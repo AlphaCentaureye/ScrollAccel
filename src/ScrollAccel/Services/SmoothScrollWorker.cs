@@ -1,0 +1,263 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+
+namespace ScrollAccel.Services;
+
+public sealed class SmoothScrollWorker : IDisposable
+{
+    private const int MaxActiveImpulses = 32;
+    private const int GlideFrameIntervalMs = 7;
+
+    private struct GlideImpulse
+    {
+        public bool Active;
+        public double TotalDelta;
+        public double EmittedSoFar;
+        public long StartTicks;
+        public double DurationSeconds;
+    }
+
+    private readonly GlideImpulse[] _impulses = new GlideImpulse[MaxActiveImpulses];
+    private readonly object _lock = new();
+    private readonly AutoResetEvent _wakeEvent = new(false);
+    private readonly Action<int> _injectWheelDelta;
+    private readonly Thread _workerThread;
+    private readonly long _frequency = Stopwatch.Frequency;
+
+    private double _directRemainder;
+    private double _glideRemainder;
+    private int _currentDirection;
+    private volatile bool _disposed;
+
+    public SmoothScrollWorker(Action<int>? injectWheelDelta = null)
+    {
+        _injectWheelDelta = injectWheelDelta ?? InjectMouseWheelNative;
+
+        _workerThread = new Thread(WorkerLoop)
+        {
+            IsBackground = true,
+            Name = "ScrollAccel.SmoothScrollWorker",
+            Priority = ThreadPriority.AboveNormal
+        };
+        _workerThread.Start();
+    }
+
+    public void Submit(double targetDelta, bool enableSmoothMomentum, int glideDurationMs)
+    {
+        if (_disposed || Math.Abs(targetDelta) < 0.001)
+            return;
+
+        if (!enableSmoothMomentum || glideDurationMs <= 0)
+        {
+            int emit;
+            lock (_lock)
+            {
+                ClearImpulsesLocked();
+                _directRemainder += targetDelta;
+                emit = (int)Math.Truncate(_directRemainder);
+                _directRemainder -= emit;
+            }
+            if (emit != 0)
+                _injectWheelDelta(emit);
+            return;
+        }
+
+        int direction = targetDelta > 0 ? 1 : -1;
+        long now = Stopwatch.GetTimestamp();
+        double durationSec = Math.Clamp(glideDurationMs, 10, 300) / 1000.0;
+
+        lock (_lock)
+        {
+            if (_currentDirection != 0 && _currentDirection != direction)
+            {
+                // Cancel opposing momentum immediately on direction reversal
+                ClearImpulsesLocked();
+            }
+
+            _currentDirection = direction;
+            _directRemainder = 0;
+
+            int slot = FindFreeSlotLocked();
+            double carriedRemainder = 0.0;
+            if (_impulses[slot].Active)
+            {
+                carriedRemainder = _impulses[slot].TotalDelta - _impulses[slot].EmittedSoFar;
+            }
+            _impulses[slot] = new GlideImpulse
+            {
+                Active = true,
+                TotalDelta = targetDelta + carriedRemainder,
+                EmittedSoFar = 0.0,
+                StartTicks = now,
+                DurationSeconds = durationSec
+            };
+        }
+
+        _wakeEvent.Set();
+    }
+
+    public void CancelPending()
+    {
+        lock (_lock)
+        {
+            ClearImpulsesLocked();
+            _directRemainder = 0;
+        }
+    }
+
+    private void ClearImpulsesLocked()
+    {
+        for (int i = 0; i < _impulses.Length; i++)
+            _impulses[i].Active = false;
+        _glideRemainder = 0;
+        _currentDirection = 0;
+    }
+
+    private int FindFreeSlotLocked()
+    {
+        int oldestIndex = 0;
+        long oldestTicks = long.MaxValue;
+
+        for (int i = 0; i < _impulses.Length; i++)
+        {
+            if (!_impulses[i].Active)
+                return i;
+
+            if (_impulses[i].StartTicks < oldestTicks)
+            {
+                oldestTicks = _impulses[i].StartTicks;
+                oldestIndex = i;
+            }
+        }
+
+        // Fold oldest impulse's unemitted remainder into slot 0 so nothing is lost
+        return oldestIndex;
+    }
+
+    private void WorkerLoop()
+    {
+        while (!_disposed)
+        {
+            // Sleep with 0% CPU until an impulse arrives
+            _wakeEvent.WaitOne();
+            if (_disposed) break;
+
+            bool timerBoosted = false;
+            try
+            {
+                NativeMethods.timeBeginPeriod(1);
+                timerBoosted = true;
+            }
+            catch
+            {
+                // Ignore if unavailable in test/restricted context
+            }
+
+            try
+            {
+                while (!_disposed)
+                {
+                    int emitDelta = StepImpulses(out bool anyActive);
+                    if (emitDelta != 0)
+                        _injectWheelDelta(emitDelta);
+
+                    if (!anyActive)
+                        break;
+
+                    Thread.Sleep(GlideFrameIntervalMs);
+                }
+            }
+            finally
+            {
+                if (timerBoosted)
+                {
+                    try { NativeMethods.timeEndPeriod(1); } catch { }
+                }
+            }
+        }
+    }
+
+    private int StepImpulses(out bool anyActive)
+    {
+        long now = Stopwatch.GetTimestamp();
+        double stepTotal = 0.0;
+        anyActive = false;
+
+        lock (_lock)
+        {
+            for (int i = 0; i < _impulses.Length; i++)
+            {
+                ref var imp = ref _impulses[i];
+                if (!imp.Active) continue;
+
+                double elapsed = (now - imp.StartTicks) / (double)_frequency;
+                double u = Math.Clamp(elapsed / imp.DurationSeconds, 0.0, 1.0);
+
+                // Cubic ease-out: responsive initial kick, smooth deceleration
+                double inv = 1.0 - u;
+                double eased = 1.0 - (inv * inv * inv);
+                double desired = imp.TotalDelta * eased;
+                double delta = desired - imp.EmittedSoFar;
+
+                imp.EmittedSoFar = desired;
+                stepTotal += delta;
+
+                if (u >= 1.0)
+                    imp.Active = false;
+                else
+                    anyActive = true;
+            }
+
+            _glideRemainder += stepTotal;
+            int emit = (int)Math.Truncate(_glideRemainder);
+            _glideRemainder -= emit;
+
+            if (!anyActive)
+            {
+                // Flush remaining >= 0.5 delta cleanly at end of glide
+                if (Math.Abs(_glideRemainder) >= 0.5)
+                {
+                    int tail = (int)Math.Round(_glideRemainder);
+                    emit += tail;
+                    _glideRemainder -= tail;
+                }
+                _glideRemainder = 0;
+                _currentDirection = 0;
+            }
+
+            return emit;
+        }
+    }
+
+    private static unsafe void InjectMouseWheelNative(int wheelDelta)
+    {
+        if (wheelDelta == 0) return;
+
+        var input = new NativeMethods.INPUT
+        {
+            Type = NativeMethods.INPUT_MOUSE,
+            Mi = new NativeMethods.MOUSEINPUT
+            {
+                Dx = 0,
+                Dy = 0,
+                MouseData = unchecked((uint)wheelDelta),
+                DwFlags = NativeMethods.MOUSEEVENTF_WHEEL,
+                Time = 0,
+                DwExtraInfo = NativeMethods.InjectedEventTag
+            }
+        };
+
+        NativeMethods.SendInput(1, &input, sizeof(NativeMethods.INPUT));
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        CancelPending();
+        _wakeEvent.Set();
+        if (_workerThread.IsAlive)
+            _workerThread.Join(500);
+        _wakeEvent.Dispose();
+    }
+}

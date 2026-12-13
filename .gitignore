@@ -55,3 +55,36 @@ CodeCoverage/
 *.VisualState.xml
 TestResult.xml
 nunit-*.xml
+
+# Local NuGet caches & restore artifacts
+.nuget/
+packages/
+project.assets.json
+*.nuget.cache
+*.nuget.dgspec.json
+*.nuget.g.props
+*.nuget.g.targets
+
+# Publish & distribution outputs
+publish/
+[Pp]ublish/
+dist/
+out/
+
+# IDE & editor metadata
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# OS & temporary files
+*.tmp
+*.bak
+*.log
+Thumbs.db
+Desktop.ini
+.DS_Store
+

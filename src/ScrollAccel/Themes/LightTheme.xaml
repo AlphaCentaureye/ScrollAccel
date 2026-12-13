@@ -1,0 +1,56 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <!-- Window & Surfaces -->
+    <SolidColorBrush x:Key="WindowBackgroundBrush" Color="#F3F3F3" />
+    <SolidColorBrush x:Key="WindowOuterBorderBrush" Color="#C2C2C2" />
+    <SolidColorBrush x:Key="SectionBorderBrush" Color="#D2D2D2" />
+
+    <!-- Text -->
+    <SolidColorBrush x:Key="PrimaryTextBrush" Color="#1A1A1A" />
+    <SolidColorBrush x:Key="SectionHeaderBrush" Color="#262626" />
+    <SolidColorBrush x:Key="SecondaryTextBrush" Color="#686868" />
+    <SolidColorBrush x:Key="DisabledTextBrush" Color="#A0A0A0" />
+
+    <!-- Accent -->
+    <SolidColorBrush x:Key="AccentBrush" Color="#0078D4" />
+    <SolidColorBrush x:Key="AccentHoverBrush" Color="#1084E0" />
+    <SolidColorBrush x:Key="AccentPressedBrush" Color="#0064B4" />
+
+    <!-- Sliders & Checkboxes -->
+    <SolidColorBrush x:Key="SliderTrackBrush" Color="#D6D6D6" />
+    <SolidColorBrush x:Key="SliderTrackDisabledBrush" Color="#E4E4E4" />
+    <SolidColorBrush x:Key="SliderThumbDisabledBrush" Color="#BDBDBD" />
+    <SolidColorBrush x:Key="CheckBoxUncheckedBgBrush" Color="#FFFFFF" />
+    <SolidColorBrush x:Key="CheckBoxUncheckedBorderBrush" Color="#7A7A7A" />
+
+    <!-- Inputs & Recessed Boxes -->
+    <SolidColorBrush x:Key="InputBackgroundBrush" Color="#FFFFFF" />
+    <SolidColorBrush x:Key="InputHoverBackgroundBrush" Color="#F5F5F5" />
+    <SolidColorBrush x:Key="InputBorderBrush" Color="#C4C4C4" />
+    <SolidColorBrush x:Key="RecessedBackgroundBrush" Color="#EAEAEA" />
+    <SolidColorBrush x:Key="SandboxBackgroundBrush" Color="#FFFFFF" />
+    <SolidColorBrush x:Key="ComboPopupBackgroundBrush" Color="#FFFFFF" />
+    <SolidColorBrush x:Key="ComboItemHoverBrush" Color="#E6F2FC" />
+
+    <!-- Buttons -->
+    <SolidColorBrush x:Key="ButtonBackgroundBrush" Color="#E5E5E5" />
+    <SolidColorBrush x:Key="ButtonHoverBackgroundBrush" Color="#DADADA" />
+    <SolidColorBrush x:Key="ButtonPressedBackgroundBrush" Color="#CECECE" />
+    <SolidColorBrush x:Key="ButtonBorderBrush" Color="#BDBDBD" />
+
+    <!-- ScrollBar -->
+    <SolidColorBrush x:Key="ScrollTrackBrush" Color="#F0F0F0" />
+    <SolidColorBrush x:Key="ScrollThumbBrush" Color="#C2C2C2" />
+    <SolidColorBrush x:Key="ScrollThumbHoverBrush" Color="#A0A0A0" />
+
+    <!-- Graph -->
+    <SolidColorBrush x:Key="GraphBackgroundBrush" Color="#FFFFFF" />
+    <SolidColorBrush x:Key="GraphBorderBrush" Color="#D2D2D2" />
+    <SolidColorBrush x:Key="GraphGridBrush" Color="#ECECEC" />
+    <SolidColorBrush x:Key="GraphAxisTextBrush" Color="#707070" />
+    <SolidColorBrush x:Key="GraphCurveBrush" Color="#0078D4" />
+    <SolidColorBrush x:Key="GraphThresholdLineBrush" Color="#BDBDBD" />
+    <SolidColorBrush x:Key="GraphDotBrush" Color="#666666" />
+
+</ResourceDictionary>

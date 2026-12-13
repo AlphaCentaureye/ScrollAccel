@@ -1,0 +1,447 @@
+<Window x:Class="ScrollAccel.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:controls="clr-namespace:ScrollAccel.Controls"
+        Title="ScrollAccel Settings"
+        Width="590"
+        SizeToContent="Height"
+        ResizeMode="NoResize"
+        WindowStyle="None"
+        WindowStartupLocation="CenterScreen"
+        ShowInTaskbar="False"
+        Background="{DynamicResource WindowBackgroundBrush}"
+        Foreground="{DynamicResource PrimaryTextBrush}"
+        FontFamily="Segoe UI"
+        FontSize="12.5"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True">
+
+    <WindowChrome.WindowChrome>
+        <WindowChrome CaptionHeight="34"
+                      ResizeBorderThickness="0"
+                      GlassFrameThickness="0"
+                      CornerRadius="0" />
+    </WindowChrome.WindowChrome>
+
+    <Window.Resources>
+        <Style TargetType="ScrollBar" BasedOn="{StaticResource FlatScrollBarStyle}" />
+    </Window.Resources>
+
+    <Border BorderBrush="{DynamicResource WindowOuterBorderBrush}"
+            BorderThickness="1"
+            Background="{DynamicResource WindowBackgroundBrush}">
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="34" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+
+            <!-- Always-Dark Title Bar -->
+            <Grid Grid.Row="0" Background="#141414">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="42" />
+                </Grid.ColumnDefinitions>
+
+                <Image Grid.Column="0"
+                       Source="pack://application:,,,/Assets/app.ico"
+                       Width="15"
+                       Height="15"
+                       Margin="11,0,8,0"
+                       VerticalAlignment="Center"
+                       RenderOptions.BitmapScalingMode="HighQuality" />
+
+                <TextBlock Grid.Column="1"
+                           Text="ScrollAccel Settings"
+                           Foreground="#F0F0F0"
+                           FontSize="12"
+                           VerticalAlignment="Center" />
+
+                <Button Grid.Column="2"
+                        WindowChrome.IsHitTestVisibleInChrome="True"
+                        Click="OnCloseClicked"
+                        ToolTip="Hide to tray"
+                        Cursor="Hand"
+                        Focusable="False">
+                    <Button.Template>
+                        <ControlTemplate TargetType="Button">
+                            <Border x:Name="CloseBg" Background="Transparent">
+                                <Path Data="M 0,0 L 9,9 M 9,0 L 0,9"
+                                      Stroke="#D8D8D8"
+                                      StrokeThickness="1.2"
+                                      HorizontalAlignment="Center"
+                                      VerticalAlignment="Center" />
+                            </Border>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsMouseOver" Value="True">
+                                    <Setter TargetName="CloseBg" Property="Background" Value="#2A2A2A" />
+                                </Trigger>
+                                <Trigger Property="IsPressed" Value="True">
+                                    <Setter TargetName="CloseBg" Property="Background" Value="#C42B1C" />
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Button.Template>
+                </Button>
+            </Grid>
+
+            <!-- Main Settings Body -->
+            <StackPanel Grid.Row="1" Margin="14,10,14,14">
+
+                <!-- Section 1: Scrolling -->
+                <GroupBox Header="Scrolling"
+                          Style="{StaticResource SharpGroupBoxStyle}"
+                          Padding="14,12,14,12">
+                    <StackPanel>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="188" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="96" />
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="30" />
+                                <RowDefinition Height="30" />
+                                <RowDefinition Height="30" />
+                                <RowDefinition Height="30" />
+                            </Grid.RowDefinitions>
+
+                            <!-- Lines per wheel tick -->
+                            <TextBlock Grid.Row="0" Grid.Column="0"
+                                       Text="Lines per wheel tick"
+                                       VerticalAlignment="Center" />
+                            <Slider x:Name="LinesPerTickSlider"
+                                    Grid.Row="0" Grid.Column="1"
+                                    Style="{StaticResource PentagonSliderStyle}"
+                                    Minimum="1.0" Maximum="10.0"
+                                    TickFrequency="0.1" IsSnapToTickEnabled="True"
+                                    ValueChanged="OnControlValueChanged" />
+                            <TextBlock x:Name="LinesPerTickValueText"
+                                       Grid.Row="0" Grid.Column="2"
+                                       Text="1.0 lines"
+                                       FontFamily="Consolas"
+                                       FontSize="12"
+                                       HorizontalAlignment="Right"
+                                       VerticalAlignment="Center" />
+
+                            <!-- Acceleration curve -->
+                            <TextBlock Grid.Row="1" Grid.Column="0"
+                                       Text="Acceleration curve"
+                                       VerticalAlignment="Center" />
+                            <Slider x:Name="AccelCurveSlider"
+                                    Grid.Row="1" Grid.Column="1"
+                                    Style="{StaticResource PentagonSliderStyle}"
+                                    Minimum="1.0" Maximum="5.0"
+                                    TickFrequency="0.05" IsSnapToTickEnabled="True"
+                                    ValueChanged="OnControlValueChanged" />
+                            <TextBlock x:Name="AccelCurveValueText"
+                                       Grid.Row="1" Grid.Column="2"
+                                       Text="2.10"
+                                       FontFamily="Consolas"
+                                       FontSize="12"
+                                       HorizontalAlignment="Right"
+                                       VerticalAlignment="Center" />
+
+                            <!-- Max acceleration -->
+                            <TextBlock Grid.Row="2" Grid.Column="0"
+                                       Text="Max acceleration"
+                                       VerticalAlignment="Center" />
+                            <Slider x:Name="MaxAccelSlider"
+                                    Grid.Row="2" Grid.Column="1"
+                                    Style="{StaticResource PentagonSliderStyle}"
+                                    Minimum="1.0" Maximum="12.0"
+                                    TickFrequency="0.5" IsSnapToTickEnabled="True"
+                                    ValueChanged="OnControlValueChanged" />
+                            <TextBlock x:Name="MaxAccelValueText"
+                                       Grid.Row="2" Grid.Column="2"
+                                       Text="6.0x"
+                                       FontFamily="Consolas"
+                                       FontSize="12"
+                                       HorizontalAlignment="Right"
+                                       VerticalAlignment="Center" />
+
+                            <!-- Speed threshold -->
+                            <TextBlock Grid.Row="3" Grid.Column="0"
+                                       Text="Speed threshold"
+                                       VerticalAlignment="Center" />
+                            <Slider x:Name="SpeedThresholdSlider"
+                                    Grid.Row="3" Grid.Column="1"
+                                    Style="{StaticResource PentagonSliderStyle}"
+                                    Minimum="0" Maximum="12"
+                                    TickFrequency="1" IsSnapToTickEnabled="True"
+                                    ValueChanged="OnControlValueChanged" />
+                            <TextBlock x:Name="SpeedThresholdValueText"
+                                       Grid.Row="3" Grid.Column="2"
+                                       Text="3 clicks/s"
+                                       FontFamily="Consolas"
+                                       FontSize="12"
+                                       HorizontalAlignment="Right"
+                                       VerticalAlignment="Center" />
+                        </Grid>
+
+                        <!-- Acceleration Curve Graph -->
+                        <controls:AccelerationGraphControl x:Name="CurveGraph"
+                                                           Height="96"
+                                                           Margin="0,8,0,0"
+                                                           AccelerationCurve="{Binding ElementName=AccelCurveSlider, Path=Value}"
+                                                           MaxAcceleration="{Binding ElementName=MaxAccelSlider, Path=Value}"
+                                                           SpeedThreshold="{Binding ElementName=SpeedThresholdSlider, Path=Value}"
+                                                           GraphBackground="{DynamicResource GraphBackgroundBrush}"
+                                                           GraphBorder="{DynamicResource GraphBorderBrush}"
+                                                           GraphGrid="{DynamicResource GraphGridBrush}"
+                                                           GraphAxisText="{DynamicResource GraphAxisTextBrush}"
+                                                           GraphCurve="{DynamicResource GraphCurveBrush}"
+                                                           GraphThresholdLine="{DynamicResource GraphThresholdLineBrush}"
+                                                           GraphDot="{DynamicResource GraphDotBrush}" />
+                    </StackPanel>
+                </GroupBox>
+
+                <!-- Section 2: Smooth momentum -->
+                <GroupBox Header="Smooth momentum"
+                          Style="{StaticResource SharpGroupBoxStyle}"
+                          Margin="0,10,0,0"
+                          Padding="14,12,14,12">
+                    <StackPanel>
+                        <CheckBox x:Name="SmoothMomentumCheckBox"
+                                  Style="{StaticResource AccentCheckBoxStyle}"
+                                  Content="Enable smooth scroll momentum and easing"
+                                  Checked="OnControlValueChanged"
+                                  Unchecked="OnControlValueChanged" />
+
+                        <Grid Margin="0,10,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="188" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="96" />
+                            </Grid.ColumnDefinitions>
+
+                            <TextBlock Grid.Column="0"
+                                       Text="Glide duration (ms)"
+                                       VerticalAlignment="Center">
+                                <TextBlock.Style>
+                                    <Style TargetType="TextBlock">
+                                        <Setter Property="Foreground" Value="{DynamicResource PrimaryTextBrush}" />
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding ElementName=SmoothMomentumCheckBox, Path=IsChecked}" Value="False">
+                                                <Setter Property="Foreground" Value="{DynamicResource DisabledTextBrush}" />
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </TextBlock.Style>
+                            </TextBlock>
+
+                            <Slider x:Name="GlideDurationSlider"
+                                    Grid.Column="1"
+                                    Style="{StaticResource PentagonSliderStyle}"
+                                    Minimum="0" Maximum="300"
+                                    TickFrequency="10" IsSnapToTickEnabled="True"
+                                    IsEnabled="{Binding ElementName=SmoothMomentumCheckBox, Path=IsChecked}"
+                                    ValueChanged="OnControlValueChanged" />
+
+                            <TextBlock x:Name="GlideDurationValueText"
+                                       Grid.Column="2"
+                                       Text="200 ms"
+                                       FontFamily="Consolas"
+                                       FontSize="12"
+                                       HorizontalAlignment="Right"
+                                       VerticalAlignment="Center">
+                                <TextBlock.Style>
+                                    <Style TargetType="TextBlock">
+                                        <Setter Property="Foreground" Value="{DynamicResource PrimaryTextBrush}" />
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding ElementName=SmoothMomentumCheckBox, Path=IsChecked}" Value="False">
+                                                <Setter Property="Foreground" Value="{DynamicResource DisabledTextBrush}" />
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </TextBlock.Style>
+                            </TextBlock>
+                        </Grid>
+                    </StackPanel>
+                </GroupBox>
+
+                <!-- Section 3: Device filter -->
+                <GroupBox Header="Device filter"
+                          Style="{StaticResource SharpGroupBoxStyle}"
+                          Margin="0,10,0,0"
+                          Padding="14,12,14,12">
+                    <StackPanel>
+                        <CheckBox x:Name="IgnoreTrackpadsCheckBox"
+                                  Style="{StaticResource AccentCheckBoxStyle}"
+                                  Content="Ignore built-in laptop trackpads (external mice only)"
+                                  Checked="OnControlValueChanged"
+                                  Unchecked="OnControlValueChanged" />
+
+                        <Grid Margin="0,12,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="128" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+
+                            <TextBlock Grid.Column="0"
+                                       Text="Test input:"
+                                       VerticalAlignment="Center"
+                                       Margin="0,0,10,0" />
+
+                            <ComboBox x:Name="TestInputComboBox"
+                                      Grid.Column="1"
+                                      Style="{StaticResource SharpComboBoxStyle}"
+                                      SelectionChanged="OnControlValueChanged">
+                                <ComboBoxItem Content="Auto-detect" Tag="AutoDetect" />
+                                <ComboBoxItem Content="External mouse" Tag="ForceExternalMouse" />
+                                <ComboBoxItem Content="Trackpad" Tag="ForceTrackpad" />
+                            </ComboBox>
+
+                            <Border Grid.Column="2"
+                                    Margin="10,0,0,0"
+                                    Height="24"
+                                    Background="{DynamicResource RecessedBackgroundBrush}"
+                                    BorderBrush="{DynamicResource InputBorderBrush}"
+                                    BorderThickness="0"
+                                    Padding="10,0">
+                                <TextBlock x:Name="LastInputText"
+                                           Text="Last input: None"
+                                           FontFamily="Consolas"
+                                           FontSize="11.5"
+                                           Foreground="{DynamicResource PrimaryTextBrush}"
+                                           HorizontalAlignment="Right"
+                                           VerticalAlignment="Center"
+                                           TextTrimming="CharacterEllipsis" />
+                            </Border>
+                        </Grid>
+                    </StackPanel>
+                </GroupBox>
+
+                <!-- Options Row -->
+                <Grid Margin="2,14,2,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+
+                    <StackPanel Grid.Row="0" Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                        <CheckBox x:Name="EnabledCheckBox"
+                                  Style="{StaticResource AccentCheckBoxStyle}"
+                                  Content="Enabled"
+                                  Checked="OnControlValueChanged"
+                                  Unchecked="OnControlValueChanged" />
+                        <CheckBox x:Name="LaunchAtStartupCheckBox"
+                                  Style="{StaticResource AccentCheckBoxStyle}"
+                                  Margin="16,0,0,0"
+                                  Content="Launch at Windows startup"
+                                  Checked="OnControlValueChanged"
+                                  Unchecked="OnControlValueChanged" />
+                    </StackPanel>
+
+                    <StackPanel Grid.Row="0" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBlock Text="Theme:"
+                                   VerticalAlignment="Center"
+                                   Margin="0,0,8,0" />
+                        <ComboBox x:Name="ThemeComboBox"
+                                  Width="92"
+                                  Style="{StaticResource SharpComboBoxStyle}"
+                                  SelectionChanged="OnThemeComboSelectionChanged">
+                            <ComboBoxItem Content="System" Tag="System" />
+                            <ComboBoxItem Content="Dark" Tag="Dark" />
+                            <ComboBoxItem Content="Light" Tag="Light" />
+                        </ComboBox>
+                    </StackPanel>
+
+                    <CheckBox x:Name="HideTrayOverflowCheckBox"
+                              Grid.Row="1" Grid.Column="0"
+                              Margin="0,10,0,0"
+                              Style="{StaticResource AccentCheckBoxStyle}"
+                              Content="Hide icon in system tray overflow"
+                              Checked="OnControlValueChanged"
+                              Unchecked="OnControlValueChanged" />
+                </Grid>
+
+                <!-- Try-It Scroll Sandbox -->
+                <Grid Margin="2,14,2,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Grid.Column="0"
+                               Text="Try it - scroll here with your new settings (press Apply first):"
+                               VerticalAlignment="Center" />
+                    <TextBlock x:Name="UnappliedChangesText"
+                               Grid.Column="1"
+                               Text="Unapplied changes"
+                               Foreground="{DynamicResource AccentBrush}"
+                               VerticalAlignment="Center"
+                               Visibility="Collapsed" />
+                </Grid>
+
+                <TextBox x:Name="TryItTextBox"
+                         Margin="2,6,2,0"
+                         Height="104"
+                         IsReadOnly="True"
+                         AcceptsReturn="True"
+                         VerticalScrollBarVisibility="Visible"
+                         HorizontalScrollBarVisibility="Disabled"
+                         Background="{DynamicResource SandboxBackgroundBrush}"
+                         Foreground="{DynamicResource PrimaryTextBrush}"
+                         BorderBrush="{DynamicResource InputBorderBrush}"
+                         BorderThickness="1"
+                         FontFamily="Consolas"
+                         FontSize="12"
+                         Padding="8,5"
+                         TextWrapping="NoWrap">
+                    <TextBox.Template>
+                        <ControlTemplate TargetType="TextBox">
+                            <Border Background="{TemplateBinding Background}"
+                                    BorderBrush="{TemplateBinding BorderBrush}"
+                                    BorderThickness="{TemplateBinding BorderThickness}"
+                                    CornerRadius="0"
+                                    SnapsToDevicePixels="True">
+                                <ScrollViewer x:Name="PART_ContentHost" Margin="0" />
+                            </Border>
+                        </ControlTemplate>
+                    </TextBox.Template>
+                </TextBox>
+
+                <!-- Bottom Action Buttons -->
+                <Grid Margin="2,14,2,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <Button Grid.Column="0"
+                            Width="128"
+                            Style="{StaticResource SharpButtonStyle}"
+                            Content="Restore defaults"
+                            Click="OnRestoreDefaultsClicked" />
+
+                    <StackPanel Grid.Column="2" Orientation="Horizontal">
+                        <Button Width="84"
+                                Style="{StaticResource SharpButtonStyle}"
+                                Content="OK"
+                                IsDefault="True"
+                                Click="OnOkClicked" />
+                        <Button Width="84"
+                                Margin="8,0,0,0"
+                                Style="{StaticResource SharpButtonStyle}"
+                                Content="Apply"
+                                Click="OnApplyClicked" />
+                        <Button Width="84"
+                                Margin="8,0,0,0"
+                                Style="{StaticResource SharpButtonStyle}"
+                                Content="Cancel"
+                                IsCancel="True"
+                                Click="OnCancelClicked" />
+                    </StackPanel>
+                </Grid>
+
+            </StackPanel>
+        </Grid>
+    </Border>
+</Window>

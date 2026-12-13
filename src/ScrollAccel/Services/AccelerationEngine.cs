@@ -1,0 +1,94 @@
+using ScrollAccel.Models;
+
+namespace ScrollAccel.Services;
+
+public readonly record struct ScrollComputeResult(
+    double TargetDelta,
+    double SpeedClicksPerSec,
+    double Multiplier);
+
+public sealed class AccelerationEngine
+{
+    public const double ReferenceMaxSpeedClicksPerSec = 24.0;
+    public const int StandardWheelDelta = 120;
+    private const double ResetIdleSeconds = 0.40;
+    private const double MinTickIntervalSeconds = 0.004;
+    private const double MaxInstantRate = 60.0;
+    private const double RateEmaAlpha = 0.45;
+
+    private long _lastTimestampTicks;
+    private int _lastDirection;
+    private double _smoothedSpeed;
+
+    public static double ComputeMultiplier(
+        double speedClicksPerSec,
+        double speedThreshold,
+        double accelerationCurve,
+        double maxAcceleration)
+    {
+        if (maxAcceleration <= 1.0 || speedClicksPerSec <= speedThreshold || speedThreshold >= ReferenceMaxSpeedClicksPerSec)
+            return 1.0;
+
+        double span = ReferenceMaxSpeedClicksPerSec - speedThreshold;
+        double t = Math.Clamp((speedClicksPerSec - speedThreshold) / span, 0.0, 1.0);
+        double curve = Math.Clamp(accelerationCurve, 1.0, 5.0);
+        return 1.0 + (maxAcceleration - 1.0) * Math.Pow(t, curve);
+    }
+
+    public ScrollComputeResult ProcessWheelTick(
+        int rawDelta,
+        long timestampTicks,
+        long stopwatchFrequency,
+        AppSettings settings,
+        int systemWheelScrollLines)
+    {
+        if (rawDelta == 0)
+            return new ScrollComputeResult(0, 0, 1.0);
+
+        int direction = rawDelta > 0 ? 1 : -1;
+        double notches = Math.Abs(rawDelta) / (double)StandardWheelDelta;
+
+        if (_lastTimestampTicks == 0 || direction != _lastDirection)
+        {
+            _smoothedSpeed = 0.0;
+        }
+        else
+        {
+            double dt = (timestampTicks - _lastTimestampTicks) / (double)stopwatchFrequency;
+            if (dt > ResetIdleSeconds || dt < 0)
+            {
+                _smoothedSpeed = 0.0;
+            }
+            else
+            {
+                double effectiveDt = Math.Max(dt, MinTickIntervalSeconds);
+                double instantRate = Math.Min(notches / effectiveDt, MaxInstantRate);
+                _smoothedSpeed = _smoothedSpeed <= 0.001
+                    ? instantRate
+                    : (_smoothedSpeed * (1.0 - RateEmaAlpha)) + (instantRate * RateEmaAlpha);
+            }
+        }
+
+        _lastTimestampTicks = timestampTicks;
+        _lastDirection = direction;
+
+        double multiplier = ComputeMultiplier(
+            _smoothedSpeed,
+            settings.SpeedThreshold,
+            settings.AccelerationCurve,
+            settings.MaxAcceleration);
+
+        int effectiveSystemLines = systemWheelScrollLines > 0 ? systemWheelScrollLines : 3;
+        double deltaPerLine = StandardWheelDelta / (double)effectiveSystemLines;
+        double targetDelta = direction * notches * settings.LinesPerWheelTick * multiplier * deltaPerLine;
+
+        return new ScrollComputeResult(targetDelta, _smoothedSpeed, multiplier);
+    }
+
+    public void Reset()
+    {
+        _lastTimestampTicks = 0;
+        _lastDirection = 0;
+        _smoothedSpeed = 0.0;
+    }
+}

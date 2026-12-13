@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/ScrollAccel/ScrollAccel.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/ScrollAccel.Tests/ScrollAccel.Tests.csproj" />
+  </Folder>
+</Solution>
