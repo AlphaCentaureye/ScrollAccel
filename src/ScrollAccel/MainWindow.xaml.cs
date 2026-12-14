@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Threading;
 using ScrollAccel.Models;
@@ -11,10 +12,17 @@ namespace ScrollAccel;
 
 public partial class MainWindow : Window
 {
+    private const int TryItLineCount = 200;
+
     private readonly AppSettings _appliedSettings;
     private readonly Action<AppSettings> _applyCallback;
     private bool _isLoading;
     private bool _closingWithApply;
+    private string? _pendingInputStatus;
+    private int _inputStatusUpdateQueued;
+    private double _tryItVirtualOffset;
+    private double? _tryItLastSetOffset;
+    private int _tryItScrollDirection;
 
     public MainWindow(AppSettings currentSettings, Action<AppSettings> applyCallback)
     {
@@ -59,19 +67,91 @@ public partial class MainWindow : Window
 
     public void UpdateLastInput(string status)
     {
-        // Always defer UI update below normal input priority so WH_MOUSE_LL returns immediately
-        Dispatcher.BeginInvoke(DispatcherPriority.Background, () => LastInputText.Text = $"Last input: {status}");
+        if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+            return;
+
+        Volatile.Write(ref _pendingInputStatus, status);
+        if (Interlocked.CompareExchange(ref _inputStatusUpdateQueued, 1, 0) != 0)
+            return;
+
+        Dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
+        {
+            Volatile.Write(ref _inputStatusUpdateQueued, 0);
+            string? latest = Interlocked.Exchange(ref _pendingInputStatus, null);
+            if (latest is not null)
+                LastInputText.Text = $"Last input: {latest}";
+        });
     }
 
     private void PopulateTryItLines()
     {
-        var sb = new StringBuilder(3600);
-        for (int i = 1; i <= 60; i++)
+        var sb = new StringBuilder(12000);
+        for (int i = 1; i <= TryItLineCount; i++)
         {
             if (i > 1) sb.AppendLine();
             sb.Append($"Line {i} - the quick brown fox jumps over the lazy dog");
         }
         TryItTextBox.Text = sb.ToString();
+        _tryItVirtualOffset = 0.0;
+        _tryItLastSetOffset = null;
+        _tryItScrollDirection = 0;
+    }
+
+    private double GetTryItLineHeight()
+    {
+        int secondLineStart = TryItTextBox.GetCharacterIndexFromLineIndex(1);
+        if (secondLineStart > 0)
+        {
+            Rect line0 = TryItTextBox.GetRectFromCharacterIndex(0);
+            Rect line1 = TryItTextBox.GetRectFromCharacterIndex(secondLineStart);
+            double delta = line1.Top - line0.Top;
+            if (delta > 1.0 && double.IsFinite(delta))
+                return delta;
+        }
+
+        if (TryItTextBox.ExtentHeight > 0.0)
+            return TryItTextBox.ExtentHeight / TryItLineCount;
+
+        return TryItTextBox.FontSize * TryItTextBox.FontFamily.LineSpacing;
+    }
+
+    private void OnTryItPreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (e.Delta == 0)
+            return;
+
+        double lineHeight = GetTryItLineHeight();
+        if (lineHeight <= 0.0 || !double.IsFinite(lineHeight))
+            return;
+
+        int sysLines = SystemParameters.WheelScrollLines;
+        int effectiveSysLines = sysLines is > 0 and <= 50 ? sysLines : 3;
+
+        // Convert incoming delta to exact lines, honoring acceleration and smooth momentum frames
+        double linesToScroll = (e.Delta / (double)AccelerationEngine.StandardWheelDelta) * effectiveSysLines;
+        double pixelDelta = -linesToScroll * lineHeight;
+
+        double maxOffset = Math.Max(0.0, TryItTextBox.ExtentHeight - TryItTextBox.ViewportHeight);
+        double currentOffset = TryItTextBox.VerticalOffset;
+
+        if (_tryItLastSetOffset is null || Math.Abs(currentOffset - _tryItLastSetOffset.Value) > 1.5)
+        {
+            _tryItVirtualOffset = currentOffset;
+            _tryItScrollDirection = 0;
+        }
+
+        int dir = pixelDelta > 0.0 ? 1 : -1;
+        if (_tryItScrollDirection != 0 && _tryItScrollDirection != dir)
+        {
+            _tryItVirtualOffset = currentOffset;
+        }
+        _tryItScrollDirection = dir;
+
+        double nextOffset = Math.Clamp(_tryItVirtualOffset + pixelDelta, 0.0, maxOffset);
+        _tryItVirtualOffset = nextOffset;
+        _tryItLastSetOffset = nextOffset;
+        TryItTextBox.ScrollToVerticalOffset(nextOffset);
+        e.Handled = true;
     }
 
     private void LoadIntoControls(AppSettings settings)
@@ -200,6 +280,15 @@ public partial class MainWindow : Window
 
     private void OnRestoreDefaultsClicked(object sender, RoutedEventArgs e)
     {
+        bool confirmed = ConfirmDialog.Show(
+            this,
+            "Restore defaults",
+            "Reset all settings to their default values?\nYou can still press Cancel afterwards to discard changes.",
+            "Restore");
+
+        if (!confirmed)
+            return;
+
         var defaults = AppSettings.CreateDefaults();
         LoadIntoControls(defaults);
         ThemeManager.ApplyWpfTheme(defaults.Theme);

@@ -14,7 +14,11 @@ public sealed class SmoothScrollWorkerTests
         worker.Submit(40.5, enableSmoothMomentum: false, glideDurationMs: 200);
         worker.Submit(40.5, enableSmoothMomentum: false, glideDurationMs: 200);
 
-        Assert.Equal(81, totalEmitted);
+        var deadline = DateTime.UtcNow.AddSeconds(2);
+        while (Volatile.Read(ref totalEmitted) < 81 && DateTime.UtcNow < deadline)
+            Thread.Sleep(10);
+
+        Assert.Equal(81, Volatile.Read(ref totalEmitted));
     }
 
     [Fact]
@@ -30,5 +34,49 @@ public sealed class SmoothScrollWorkerTests
             Thread.Sleep(15);
 
         Assert.Equal(120, Volatile.Read(ref totalEmitted));
+    }
+
+    [Fact]
+    public void Submit_SmoothMode_FastSpeedHasLongerMomentumThanSlowSpeed()
+    {
+        int slowTotal = 0;
+        using var slowWorker = new SmoothScrollWorker(delta => Interlocked.Add(ref slowTotal, delta));
+        slowWorker.Submit(120.0, enableSmoothMomentum: true, glideDurationMs: 240, speedClicksPerSec: 0.0);
+
+        int fastTotal = 0;
+        using var fastWorker = new SmoothScrollWorker(delta => Interlocked.Add(ref fastTotal, delta));
+        fastWorker.Submit(120.0, enableSmoothMomentum: true, glideDurationMs: 240, speedClicksPerSec: 15.0);
+
+        // At ~130ms, slow (duration ~84ms) should be finished while fast (duration ~312ms) is still gliding
+        Thread.Sleep(130);
+        int slowAtMid = Volatile.Read(ref slowTotal);
+        int fastAtMid = Volatile.Read(ref fastTotal);
+
+        var deadline = DateTime.UtcNow.AddSeconds(2);
+        while ((Volatile.Read(ref slowTotal) < 120 || Volatile.Read(ref fastTotal) < 120) && DateTime.UtcNow < deadline)
+            Thread.Sleep(15);
+
+        Assert.Equal(120, slowAtMid);
+        Assert.InRange(fastAtMid, 1, 119);
+        Assert.Equal(120, Volatile.Read(ref slowTotal));
+        Assert.Equal(120, Volatile.Read(ref fastTotal));
+    }
+
+    [Fact]
+    public async Task Submit_ConcurrentWithDispose_DoesNotThrow()
+    {
+        var worker = new SmoothScrollWorker(_ => { });
+
+        var submitTask = Task.Run(() =>
+        {
+            for (int i = 0; i < 500; i++)
+            {
+                worker.Submit(40.0, enableSmoothMomentum: i % 2 == 0, glideDurationMs: 60);
+            }
+        });
+
+        await Task.Delay(5);
+        worker.Dispose();
+        await submitTask;
     }
 }

@@ -5,11 +5,12 @@ namespace ScrollAccel.Services;
 public readonly record struct ScrollComputeResult(
     double TargetDelta,
     double SpeedClicksPerSec,
-    double Multiplier);
+    double Multiplier,
+    double LinesScrolled = 0.0);
 
 public sealed class AccelerationEngine
 {
-    public const double ReferenceMaxSpeedClicksPerSec = 24.0;
+    public const double ReferenceMaxSpeedClicksPerSec = 15.0;
     public const int StandardWheelDelta = 120;
     private const double ResetIdleSeconds = 0.40;
     private const double MinTickIntervalSeconds = 0.004;
@@ -43,7 +44,7 @@ public sealed class AccelerationEngine
         int systemWheelScrollLines)
     {
         if (rawDelta == 0)
-            return new ScrollComputeResult(0, 0, 1.0);
+            return new ScrollComputeResult(0, 0, 1.0, 0.0);
 
         int direction = rawDelta > 0 ? 1 : -1;
         double notches = Math.Abs(rawDelta) / (double)StandardWheelDelta;
@@ -80,9 +81,10 @@ public sealed class AccelerationEngine
 
         int effectiveSystemLines = systemWheelScrollLines > 0 ? systemWheelScrollLines : 3;
         double deltaPerLine = StandardWheelDelta / (double)effectiveSystemLines;
-        double targetDelta = direction * notches * settings.LinesPerWheelTick * multiplier * deltaPerLine;
+        double linesScrolled = notches * settings.LinesPerWheelTick * multiplier;
+        double targetDelta = direction * linesScrolled * deltaPerLine;
 
-        return new ScrollComputeResult(targetDelta, _smoothedSpeed, multiplier);
+        return new ScrollComputeResult(targetDelta, _smoothedSpeed, multiplier, linesScrolled);
     }
 
     public void Reset()

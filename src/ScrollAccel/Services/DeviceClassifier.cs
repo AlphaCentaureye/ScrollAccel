@@ -1,7 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-using System.Windows.Interop;
 
 namespace ScrollAccel.Services;
 
@@ -31,26 +30,42 @@ public sealed unsafe class DeviceClassifier : IDisposable
     private static readonly string[] ExternalMousePrefixes = ["HID\\VID_", "HID#VID_", "BTHENUM", "BTHLEDEVICE", "USB\\VID_", "USB#VID_"];
 
     private readonly ConcurrentDictionary<IntPtr, InputDeviceKind> _deviceCache = new();
-    private readonly HwndSource _hwndSource;
     private readonly long _frequency = Stopwatch.Frequency;
+    private readonly ManualResetEventSlim _readyEvent = new(false);
+    private readonly NativeMethods.WndProcDelegate? _wndProcDelegate;
+    private readonly Thread? _rawInputThread;
 
+    private uint _rawInputThreadId;
     private long _lastTouchpadHidTicks;
     private long _lastMouseEventTicks;
     private int _lastMouseKind = (int)InputDeviceKind.Unknown;
     private int _hasTouchpadDevice;
-    private bool _disposed;
+    private int _disposedFlag;
+
+    private bool IsDisposed => Volatile.Read(ref _disposedFlag) != 0;
 
     public DeviceClassifier()
+        : this(startRawInputListener: true)
     {
-        var parameters = new HwndSourceParameters("ScrollAccel.RawInput")
+    }
+
+    internal DeviceClassifier(bool startRawInputListener)
+    {
+        if (!startRawInputListener)
         {
-            ParentWindow = NativeMethods.HWND_MESSAGE,
-            Width = 0,
-            Height = 0
+            _readyEvent.Set();
+            return;
+        }
+
+        _wndProcDelegate = WndProc;
+        _rawInputThread = new Thread(RawInputLoop)
+        {
+            IsBackground = true,
+            Name = "ScrollAccel.RawInput",
+            Priority = ThreadPriority.Normal
         };
-        _hwndSource = new HwndSource(parameters);
-        _hwndSource.AddHook(WndProc);
-        RegisterDevices(_hwndSource.Handle);
+        _rawInputThread.Start();
+        _readyEvent.Wait(2000);
     }
 
     public InputDeviceKind LastMouseKind => (InputDeviceKind)Volatile.Read(ref _lastMouseKind);
@@ -159,25 +174,112 @@ public sealed unsafe class DeviceClassifier : IDisposable
         NativeMethods.RegisterRawInputDevices(devices, (uint)devices.Length, (uint)sizeof(NativeMethods.RAWINPUTDEVICE));
     }
 
-    private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    private void RawInputLoop()
     {
-        if (msg == NativeMethods.WM_INPUT)
+        string className = $"ScrollAccel.RawInput.{Guid.NewGuid():N}";
+        IntPtr hInstance = NativeMethods.GetModuleHandleW(null);
+        IntPtr hwnd = IntPtr.Zero;
+        ushort classAtom = 0;
+
+        try
         {
-            ProcessRawInput(lParam);
+            Volatile.Write(ref _rawInputThreadId, NativeMethods.GetCurrentThreadId());
+
+            IntPtr wndProcPtr = Marshal.GetFunctionPointerForDelegate(_wndProcDelegate!);
+            fixed (char* pClassName = className)
+            {
+                var wc = new NativeMethods.WNDCLASSEXW
+                {
+                    CbSize = (uint)sizeof(NativeMethods.WNDCLASSEXW),
+                    LpfnWndProc = wndProcPtr,
+                    HInstance = hInstance,
+                    LpszClassName = pClassName
+                };
+                classAtom = NativeMethods.RegisterClassExW(&wc);
+            }
+
+            if (classAtom != 0)
+            {
+                hwnd = NativeMethods.CreateWindowExW(
+                    0,
+                    className,
+                    "ScrollAccel.RawInput",
+                    0,
+                    0, 0, 0, 0,
+                    NativeMethods.HWND_MESSAGE,
+                    IntPtr.Zero,
+                    hInstance,
+                    IntPtr.Zero);
+
+                if (hwnd != IntPtr.Zero)
+                {
+                    RegisterDevices(hwnd);
+                }
+            }
         }
-        else if (msg == NativeMethods.WM_INPUT_DEVICE_CHANGE)
+        finally
         {
-            _deviceCache.Clear();
+            _readyEvent.Set();
         }
-        return IntPtr.Zero;
+
+        try
+        {
+            if (hwnd != IntPtr.Zero)
+            {
+                while (!IsDisposed && NativeMethods.GetMessageW(out var msg, IntPtr.Zero, 0, 0) > 0)
+                {
+                    NativeMethods.TranslateMessage(ref msg);
+                    NativeMethods.DispatchMessageW(ref msg);
+                }
+            }
+        }
+        finally
+        {
+            if (hwnd != IntPtr.Zero)
+                NativeMethods.DestroyWindow(hwnd);
+            if (classAtom != 0)
+                NativeMethods.UnregisterClassW(className, hInstance);
+            GC.KeepAlive(_wndProcDelegate);
+        }
+    }
+
+    private IntPtr WndProc(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam)
+    {
+        try
+        {
+            if (IsDisposed)
+                return NativeMethods.DefWindowProcW(hwnd, msg, wParam, lParam);
+
+            if (msg == NativeMethods.WM_INPUT)
+            {
+                ProcessRawInput(lParam);
+            }
+            else if (msg == NativeMethods.WM_INPUT_DEVICE_CHANGE)
+            {
+                _deviceCache.Clear();
+            }
+        }
+        catch
+        {
+            // Never let exceptions unwind across Win32 message dispatch
+        }
+
+        return NativeMethods.DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 
     private void ProcessRawInput(IntPtr hRawInput)
     {
+        if (IsDisposed || hRawInput == IntPtr.Zero)
+            return;
+
         uint size = 0;
         uint headerSize = (uint)sizeof(NativeMethods.RAWINPUTHEADER);
-        if (NativeMethods.GetRawInputData(hRawInput, NativeMethods.RID_INPUT, null, ref size, headerSize) != 0 || size == 0)
+        if (NativeMethods.GetRawInputData(hRawInput, NativeMethods.RID_INPUT, null, ref size, headerSize) != 0 ||
+            size < headerSize ||
+            size > 65536)
+        {
             return;
+        }
 
         if (size <= 256)
         {
@@ -201,7 +303,8 @@ public sealed unsafe class DeviceClassifier : IDisposable
     private void HandleRawInputBuffer(IntPtr hRawInput, byte* buffer, uint size, uint headerSize)
     {
         uint actual = size;
-        if (NativeMethods.GetRawInputData(hRawInput, NativeMethods.RID_INPUT, buffer, ref actual, headerSize) == unchecked((uint)-1))
+        uint bytesRead = NativeMethods.GetRawInputData(hRawInput, NativeMethods.RID_INPUT, buffer, ref actual, headerSize);
+        if (bytesRead == unchecked((uint)-1) || actual < headerSize)
             return;
 
         var header = *(NativeMethods.RAWINPUTHEADER*)buffer;
@@ -218,19 +321,26 @@ public sealed unsafe class DeviceClassifier : IDisposable
 
         if (header.DwType == NativeMethods.RIM_TYPEMOUSE)
         {
-            var kind = header.HDevice == IntPtr.Zero
-                ? InputDeviceKind.BuiltInTrackpad
-                : GetOrClassifyDevice(header.HDevice, isHidQuery: false);
-
-            Volatile.Write(ref _lastMouseKind, (int)kind);
-            Volatile.Write(ref _lastMouseEventTicks, Stopwatch.GetTimestamp());
+            RecordMouseHeader(header.HDevice);
         }
+    }
+
+    internal void RecordMouseHeader(IntPtr hDevice, InputDeviceKind? simulatedDeviceKind = null)
+    {
+        // Software-injected input (e.g. SendInput from SmoothScrollWorker) always has HDevice == IntPtr.Zero.
+        // Ignore it so injected scroll frames never overwrite physical mouse classification as BuiltInTrackpad.
+        if (hDevice == IntPtr.Zero)
+            return;
+
+        var kind = simulatedDeviceKind ?? GetOrClassifyDevice(hDevice, isHidQuery: false);
+        Volatile.Write(ref _lastMouseKind, (int)kind);
+        Volatile.Write(ref _lastMouseEventTicks, Stopwatch.GetTimestamp());
     }
 
     private InputDeviceKind GetOrClassifyDevice(IntPtr hDevice, bool isHidQuery)
     {
         if (hDevice == IntPtr.Zero)
-            return InputDeviceKind.BuiltInTrackpad;
+            return InputDeviceKind.Unknown;
 
         if (_deviceCache.TryGetValue(hDevice, out var cached))
             return cached;
@@ -268,19 +378,33 @@ public sealed unsafe class DeviceClassifier : IDisposable
         if (charCount == 0 || charCount > 1024)
             return InputDeviceKind.ExternalMouse;
 
-        char* nameBuf = stackalloc char[(int)charCount];
-        if (NativeMethods.GetRawInputDeviceInfoW(hDevice, NativeMethods.RIDI_DEVICENAME, nameBuf, ref charCount) == unchecked((uint)-1))
+        uint allocCount = charCount;
+        char* nameBuf = stackalloc char[(int)allocCount];
+        uint resultCount = NativeMethods.GetRawInputDeviceInfoW(hDevice, NativeMethods.RIDI_DEVICENAME, nameBuf, ref charCount);
+        if (resultCount == unchecked((uint)-1) || resultCount == 0)
             return InputDeviceKind.ExternalMouse;
 
-        string deviceName = new(nameBuf);
+        int safeLength = (int)Math.Min(resultCount, allocCount);
+        string deviceName = new string(nameBuf, 0, safeLength).TrimEnd('\0');
         return ClassifyDeviceStrings(deviceName);
     }
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        _hwndSource.RemoveHook(WndProc);
-        _hwndSource.Dispose();
+        if (Interlocked.Exchange(ref _disposedFlag, 1) != 0)
+            return;
+
+        _readyEvent.Wait(500);
+        uint threadId = Volatile.Read(ref _rawInputThreadId);
+        if (threadId != 0)
+        {
+            NativeMethods.PostThreadMessageW(threadId, NativeMethods.WM_QUIT, IntPtr.Zero, IntPtr.Zero);
+        }
+
+        if (_rawInputThread is { IsAlive: true })
+            _rawInputThread.Join(1000);
+
+        if (_rawInputThread is null || !_rawInputThread.IsAlive)
+            _readyEvent.Dispose();
     }
 }

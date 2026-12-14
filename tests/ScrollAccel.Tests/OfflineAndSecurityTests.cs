@@ -50,6 +50,44 @@ public sealed class OfflineAndSecurityTests
     }
 
     [Fact]
+    public void Assembly_AllPInvokeEntryPointsExistInSystem32Dlls()
+    {
+        var appAssembly = typeof(AppSettings).Assembly;
+        var pinvokeMethods = appAssembly.GetTypes()
+            .SelectMany(t => t.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.DeclaredOnly))
+            .Select(m => (Method: m, Attr: m.GetCustomAttribute<DllImportAttribute>()))
+            .Where(x => x.Attr is not null)
+            .ToArray();
+
+        Assert.NotEmpty(pinvokeMethods);
+
+        var loadedLibraries = new Dictionary<string, IntPtr>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            foreach (var (method, attr) in pinvokeMethods)
+            {
+                string dll = attr!.Value;
+                if (!loadedLibraries.TryGetValue(dll, out IntPtr handle))
+                {
+                    handle = NativeLibrary.Load(dll, appAssembly, DllImportSearchPath.System32);
+                    loadedLibraries[dll] = handle;
+                }
+
+                string entryPoint = string.IsNullOrEmpty(attr.EntryPoint) ? method.Name : attr.EntryPoint;
+                bool found = NativeLibrary.TryGetExport(handle, entryPoint, out _);
+                Assert.True(found, $"Missing export '{entryPoint}' in '{dll}' for {method.DeclaringType?.Name}.{method.Name}");
+            }
+        }
+        finally
+        {
+            foreach (IntPtr handle in loadedLibraries.Values)
+            {
+                NativeLibrary.Free(handle);
+            }
+        }
+    }
+
+    [Fact]
     public void Normalize_ReplacesNaNAndInfinityWithSafeDefaults()
     {
         var settings = new AppSettings

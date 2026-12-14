@@ -17,4 +17,20 @@ public sealed class DeviceClassifierTests
         var actual = DeviceClassifier.ClassifyDeviceStrings(deviceName);
         Assert.Equal(expected, actual);
     }
+
+    [Fact]
+    public void RecordMouseHeader_ZeroHandleInjectedInput_DoesNotPoisonExternalMouseState()
+    {
+        using var classifier = new DeviceClassifier(startRawInputListener: false);
+
+        classifier.RecordMouseHeader(new IntPtr(1234), InputDeviceKind.ExternalMouse);
+        Assert.Equal(InputDeviceKind.ExternalMouse, classifier.LastMouseKind);
+        Assert.False(classifier.IsLikelyTrackpadWheelEvent(120));
+
+        // Software-injected SendInput events arrive in WM_INPUT with HDevice == IntPtr.Zero
+        classifier.RecordMouseHeader(IntPtr.Zero);
+
+        Assert.Equal(InputDeviceKind.ExternalMouse, classifier.LastMouseKind);
+        Assert.False(classifier.IsLikelyTrackpadWheelEvent(120));
+    }
 }

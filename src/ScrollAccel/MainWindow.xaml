@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:controls="clr-namespace:ScrollAccel.Controls"
         Title="ScrollAccel Settings"
-        Width="590"
+        Width="620"
         SizeToContent="Height"
         ResizeMode="NoResize"
         WindowStyle="None"
@@ -276,7 +276,7 @@
                         <Grid Margin="0,12,0,0">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="Auto" />
-                                <ColumnDefinition Width="128" />
+                                <ColumnDefinition Width="118" />
                                 <ColumnDefinition Width="*" />
                             </Grid.ColumnDefinitions>
 
@@ -300,7 +300,7 @@
                                     Background="{DynamicResource RecessedBackgroundBrush}"
                                     BorderBrush="{DynamicResource InputBorderBrush}"
                                     BorderThickness="0"
-                                    Padding="10,0">
+                                    Padding="8,0">
                                 <TextBlock x:Name="LastInputText"
                                            Text="Last input: None"
                                            FontFamily="Consolas"
@@ -386,6 +386,7 @@
                          AcceptsReturn="True"
                          VerticalScrollBarVisibility="Visible"
                          HorizontalScrollBarVisibility="Disabled"
+                         PreviewMouseWheel="OnTryItPreviewMouseWheel"
                          Background="{DynamicResource SandboxBackgroundBrush}"
                          Foreground="{DynamicResource PrimaryTextBrush}"
                          BorderBrush="{DynamicResource InputBorderBrush}"

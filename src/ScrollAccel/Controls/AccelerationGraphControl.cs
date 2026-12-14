@@ -138,7 +138,8 @@ public sealed class AccelerationGraphControl : FrameworkElement
         double plotW = Math.Max(10.0, w - padLeft - padRight);
         double plotH = Math.Max(10.0, h - padTop - padBottom);
 
-        double MapX(double speed) => padLeft + (Math.Clamp(speed, 0.0, 24.0) / 24.0) * plotW;
+        const double maxSpeed = AccelerationEngine.ReferenceMaxSpeedClicksPerSec;
+        double MapX(double speed) => padLeft + (Math.Clamp(speed, 0.0, maxSpeed) / maxSpeed) * plotW;
         double MapY(double mult) => padTop + plotH - ((Math.Clamp(mult, 1.0, 12.0) - 1.0) / 11.0) * plotH;
 
         var gridPen = GetOrCreatePen(GraphGrid, ref _cachedGridBrush, ref _cachedGridPen, 1.0, dashed: false, rounded: false);
@@ -168,13 +169,13 @@ public sealed class AccelerationGraphControl : FrameworkElement
         var dashedPen = GetOrCreatePen(GraphThresholdLine, ref _cachedThresholdBrush, ref _cachedDashedPen, 1.0, dashed: true, rounded: false);
         dc.DrawLine(dashedPen, new Point(threshX, padTop), new Point(threshX, padTop + plotH));
 
-        // Bottom X-axis labels: 0, 8, 16, 24 clicks/s
+        // Bottom X-axis labels: 0, 5, 10, 15 clicks/s
         (double xVal, string label, bool alignRight)[] xTicks =
         [
             (0.0, "0", false),
-            (8.0, "8", false),
-            (16.0, "16", false),
-            (24.0, "24 clicks/s", true)
+            (5.0, "5", false),
+            (10.0, "10", false),
+            (15.0, "15 clicks/s", true)
         ];
 
         foreach (var (xVal, label, alignRight) in xTicks)
@@ -199,7 +200,7 @@ public sealed class AccelerationGraphControl : FrameworkElement
             dc.DrawText(text, new Point(textX, padTop + plotH + 4.0));
         }
 
-        // Smooth acceleration curve from 0 to 24 clicks/s
+        // Smooth acceleration curve from 0 to ReferenceMaxSpeedClicksPerSec
         var geometry = new StreamGeometry();
         using (var ctx = geometry.Open())
         {
@@ -207,9 +208,9 @@ public sealed class AccelerationGraphControl : FrameworkElement
             double firstMult = AccelerationEngine.ComputeMultiplier(0.0, SpeedThreshold, AccelerationCurve, MaxAcceleration);
             ctx.BeginFigure(new Point(MapX(0.0), MapY(firstMult)), isFilled: false, isClosed: false);
 
-            for (double s = step; s <= 24.0 + 0.001; s += step)
+            for (double s = step; s <= maxSpeed + 0.001; s += step)
             {
-                double speed = Math.Min(24.0, s);
+                double speed = Math.Min(maxSpeed, s);
                 double mult = AccelerationEngine.ComputeMultiplier(speed, SpeedThreshold, AccelerationCurve, MaxAcceleration);
                 ctx.LineTo(new Point(MapX(speed), MapY(mult)), isStroked: true, isSmoothJoin: true);
             }
