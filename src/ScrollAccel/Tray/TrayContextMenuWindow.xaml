@@ -1,0 +1,36 @@
+<Window x:Class="ScrollAccel.Tray.TrayContextMenuWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        WindowStyle="None"
+        ResizeMode="NoResize"
+        SizeToContent="WidthAndHeight"
+        ShowInTaskbar="False"
+        Topmost="True"
+        FontFamily="Segoe UI"
+        FontSize="12"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True">
+
+    <WindowChrome.WindowChrome>
+        <WindowChrome CaptionHeight="0"
+                      ResizeBorderThickness="0"
+                      GlassFrameThickness="0"
+                      CornerRadius="0" />
+    </WindowChrome.WindowChrome>
+
+    <Border x:Name="OuterBorder"
+            BorderThickness="1"
+            Padding="2,3"
+            MinWidth="196">
+        <Grid>
+            <!-- Continuous vertical gutter divider -->
+            <Rectangle x:Name="GutterDivider"
+                       Width="1"
+                       HorizontalAlignment="Left"
+                       Margin="29,3,0,3"
+                       IsHitTestVisible="False" />
+
+            <StackPanel x:Name="ItemsPanel" Orientation="Vertical" />
+        </Grid>
+    </Border>
+</Window>

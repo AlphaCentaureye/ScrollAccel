@@ -112,8 +112,7 @@ public sealed unsafe class MouseHookService : IDisposable
 
     private void InstallHook()
     {
-        using var module = Process.GetCurrentProcess().MainModule;
-        IntPtr hMod = NativeMethods.GetModuleHandleW(module?.ModuleName);
+        IntPtr hMod = NativeMethods.GetModuleHandleW(null);
         IntPtr handle = NativeMethods.SetWindowsHookExW(NativeMethods.WH_MOUSE_LL, _hookProc, hMod, 0);
         if (handle == IntPtr.Zero)
         {

@@ -44,7 +44,8 @@
                     <ColumnDefinition Width="42" />
                 </Grid.ColumnDefinitions>
 
-                <Image Grid.Column="0"
+                <Image x:Name="TitleBarIcon"
+                       Grid.Column="0"
                        Source="pack://application:,,,/Assets/app.ico"
                        Width="15"
                        Height="15"

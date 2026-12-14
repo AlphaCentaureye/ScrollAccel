@@ -18,6 +18,7 @@ public partial class MainWindow : Window
     private readonly Action<AppSettings> _applyCallback;
     private bool _isLoading;
     private bool _closingWithApply;
+    private bool _isClosed;
     private string? _pendingInputStatus;
     private int _inputStatusUpdateQueued;
     private double _tryItVirtualOffset;
@@ -43,6 +44,12 @@ public partial class MainWindow : Window
         base.OnClosing(e);
     }
 
+    protected override void OnClosed(EventArgs e)
+    {
+        _isClosed = true;
+        base.OnClosed(e);
+    }
+
     protected override void OnSourceInitialized(EventArgs e)
     {
         base.OnSourceInitialized(e);
@@ -63,11 +70,12 @@ public partial class MainWindow : Window
     {
         updated.CopyTo(_appliedSettings);
         LoadIntoControls(_appliedSettings);
+        UpdateTitleBarIcon(_appliedSettings.Enabled);
     }
 
     public void UpdateLastInput(string status)
     {
-        if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+        if (_isClosed || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
             return;
 
         Volatile.Write(ref _pendingInputStatus, status);
@@ -78,9 +86,18 @@ public partial class MainWindow : Window
         {
             Volatile.Write(ref _inputStatusUpdateQueued, 0);
             string? latest = Interlocked.Exchange(ref _pendingInputStatus, null);
-            if (latest is not null)
+            if (!_isClosed && latest is not null)
                 LastInputText.Text = $"Last input: {latest}";
         });
+    }
+
+    private void UpdateTitleBarIcon(bool enabled)
+    {
+        if (AppIconHelper.GetTitleBarIcon(enabled) is { } icon)
+        {
+            TitleBarIcon.Source = icon;
+            Icon = icon;
+        }
     }
 
     private void PopulateTryItLines()
@@ -177,6 +194,7 @@ public partial class MainWindow : Window
 
             UpdateReadoutLabels();
             UpdateDirtyState();
+            UpdateTitleBarIcon(_appliedSettings.Enabled);
         }
         finally
         {
@@ -276,6 +294,7 @@ public partial class MainWindow : Window
         draft.CopyTo(_appliedSettings);
         _applyCallback(draft);
         UpdateDirtyState();
+        UpdateTitleBarIcon(_appliedSettings.Enabled);
     }
 
     private void OnRestoreDefaultsClicked(object sender, RoutedEventArgs e)

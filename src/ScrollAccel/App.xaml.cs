@@ -14,6 +14,7 @@ public partial class App : Application
     private const string ActivateEventName = @"Local\ScrollAccel.ShowSettings.Event";
 
     private Mutex? _instanceMutex;
+    private bool _ownsMutex;
     private EventWaitHandle? _activateEvent;
     private RegisteredWaitHandle? _activateWaitRegistration;
     private volatile bool _exiting;
@@ -29,6 +30,7 @@ public partial class App : Application
         base.OnStartup(e);
 
         _instanceMutex = new Mutex(initiallyOwned: true, InstanceMutexName, out bool createdNew);
+        _ownsMutex = createdNew;
         _activateEvent = new EventWaitHandle(initialState: false, EventResetMode.AutoReset, ActivateEventName);
 
         bool startInTray = e.Args.Any(arg =>
@@ -68,7 +70,6 @@ public partial class App : Application
         _mouseHook = new MouseHookService(_currentSettings, _deviceClassifier);
 
         _trayService = new TrayIconService(_currentSettings);
-        _trayService.UpdateState(_currentSettings);
         _trayService.OpenSettingsRequested += ShowSettingsWindow;
         _trayService.ToggleSettingRequested += OnQuickToggleSetting;
         _trayService.ExitRequested += () => Shutdown(0);
@@ -125,7 +126,14 @@ public partial class App : Application
         updated.Normalize();
         updated.CopyTo(_currentSettings);
 
-        SettingsStore.Save(_currentSettings);
+        try
+        {
+            SettingsStore.Save(_currentSettings);
+        }
+        catch
+        {
+            // Best-effort save shouldn't crash the tray application
+        }
         StartupService.SetLaunchAtStartup(_currentSettings.LaunchAtStartup);
         StartupService.ApplyTrayOverflowPreference(_currentSettings.HideIconInTrayOverflow);
         ThemeManager.ApplyWpfTheme(_currentSettings.Theme);
@@ -169,6 +177,10 @@ public partial class App : Application
         }
 
         _activateEvent?.Dispose();
+        if (_ownsMutex && _instanceMutex is not null)
+        {
+            try { _instanceMutex.ReleaseMutex(); } catch { }
+        }
         _instanceMutex?.Dispose();
 
         _trayService?.Dispose();

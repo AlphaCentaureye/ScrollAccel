@@ -165,16 +165,6 @@ public sealed class SmoothScrollWorker : IDisposable
             bool timerBoosted = false;
             try
             {
-                NativeMethods.timeBeginPeriod(1);
-                timerBoosted = true;
-            }
-            catch
-            {
-                // Ignore if unavailable in test/restricted context
-            }
-
-            try
-            {
                 while (!_disposed)
                 {
                     int emitDelta = StepImpulses(out bool anyActive);
@@ -193,6 +183,19 @@ public sealed class SmoothScrollWorker : IDisposable
                     if (!anyActive)
                         break;
 
+                    if (!timerBoosted)
+                    {
+                        try
+                        {
+                            NativeMethods.timeBeginPeriod(1);
+                            timerBoosted = true;
+                        }
+                        catch
+                        {
+                            // Ignore if unavailable in test/restricted context
+                        }
+                    }
+
                     Thread.Sleep(GlideFrameIntervalMs);
                 }
             }
@@ -208,12 +211,13 @@ public sealed class SmoothScrollWorker : IDisposable
 
     private int StepImpulses(out bool anyActive)
     {
-        long now = Stopwatch.GetTimestamp();
         double stepTotal = 0.0;
         anyActive = false;
 
         lock (_lock)
         {
+            long now = Stopwatch.GetTimestamp();
+
             if (_pendingDirectDelta != 0)
             {
                 int directEmit = (int)Math.Clamp(_pendingDirectDelta, int.MinValue, int.MaxValue);

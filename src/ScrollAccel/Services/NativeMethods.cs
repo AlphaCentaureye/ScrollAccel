@@ -10,13 +10,9 @@ internal static unsafe partial class NativeMethods
     public const int WM_MOUSEWHEEL = 0x020A;
     public const int WM_INPUT = 0x00FF;
     public const int WM_INPUT_DEVICE_CHANGE = 0x00FE;
-    public const int WM_COMMAND = 0x0111;
-    public const int WM_MEASUREITEM = 0x002C;
-    public const int WM_DRAWITEM = 0x002B;
     public const int WM_LBUTTONUP = 0x0202;
     public const int WM_RBUTTONUP = 0x0205;
     public const int WM_CONTEXTMENU = 0x007B;
-    public const int WM_NULL = 0x0000;
     public const int WM_QUIT = 0x0012;
     public const int WM_APP = 0x8000;
     public const int WM_TRAYICON = WM_APP + 1;
@@ -50,9 +46,12 @@ internal static unsafe partial class NativeMethods
 
     public const uint SPI_GETWHEELSCROLLLINES = 0x0068;
     public const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+    public const int DWMWA_BORDER_COLOR = 34;
+    public const int DWMWCP_DONOTROUND = 1;
     public const int DWMWCP_ROUNDSMALL = 3;
+    public const int DWMWA_COLOR_NONE = unchecked((int)0xFFFFFFFE);
 
-    // Tray icon & legacy menu constants
+    // Tray icon & monitor constants
     public const uint NIM_ADD = 0x00000000;
     public const uint NIM_MODIFY = 0x00000001;
     public const uint NIM_DELETE = 0x00000002;
@@ -60,26 +59,10 @@ internal static unsafe partial class NativeMethods
     public const uint NIF_ICON = 0x00000002;
     public const uint NIF_TIP = 0x00000004;
 
-    public const uint MF_SEPARATOR = 0x00000800;
-    public const uint MF_OWNERDRAW = 0x00000100;
-    public const uint TPM_RIGHTBUTTON = 0x0002;
-    public const uint TPM_RETURNCMD = 0x0100;
-    public const uint TPM_NONOTIFY = 0x0080;
-
-    public const uint ODS_SELECTED = 0x0001;
-    public const uint ODS_DISABLED = 0x0004;
+    public const uint MONITOR_DEFAULTTONEAREST = 0x00000002;
 
     public const int SM_CXSMICON = 49;
     public const int SM_CYSMICON = 50;
-    public const int LOGPIXELSY = 90;
-    public const int TRANSPARENT = 1;
-    public const int FW_NORMAL = 400;
-    public const int FW_BOLD = 700;
-    public const uint DEFAULT_CHARSET = 1;
-    public const uint CLEARTYPE_QUALITY = 5;
-    public const uint DT_LEFT = 0x00000000;
-    public const uint DT_VCENTER = 0x00000004;
-    public const uint DT_SINGLELINE = 0x00000020;
 
     public static readonly IntPtr HWND_MESSAGE = new(-3);
 
@@ -103,10 +86,12 @@ internal static unsafe partial class NativeMethods
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    public struct SIZE
+    public struct MONITORINFO
     {
-        public int Cx;
-        public int Cy;
+        public uint CbSize;
+        public RECT RcMonitor;
+        public RECT RcWork;
+        public uint DwFlags;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -217,31 +202,6 @@ internal static unsafe partial class NativeMethods
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    public struct MEASUREITEMSTRUCT
-    {
-        public uint CtlType;
-        public uint CtlID;
-        public uint ItemID;
-        public uint ItemWidth;
-        public uint ItemHeight;
-        public IntPtr ItemData;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    public struct DRAWITEMSTRUCT
-    {
-        public uint CtlType;
-        public uint CtlID;
-        public uint ItemID;
-        public uint ItemAction;
-        public uint ItemState;
-        public IntPtr HwndItem;
-        public IntPtr HDC;
-        public RECT RcItem;
-        public IntPtr ItemData;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
     public struct MSG
     {
         public IntPtr Hwnd;
@@ -325,46 +285,16 @@ internal static unsafe partial class NativeMethods
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool DestroyIcon(IntPtr hIcon);
 
-    [DllImport("user32.dll", SetLastError = true)]
-    public static extern IntPtr CreatePopupMenu();
-
-    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool AppendMenuW(IntPtr hMenu, uint uFlags, UIntPtr uIDNewItem, IntPtr lpNewItem);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool DestroyMenu(IntPtr hMenu);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    public static extern uint TrackPopupMenuEx(IntPtr hMenu, uint uFlags, int x, int y, IntPtr hwnd, IntPtr lptpm);
-
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool GetCursorPos(out POINT lpPoint);
 
     [DllImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool SetForegroundWindow(IntPtr hWnd);
-
-    [DllImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool PostMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
-
-    [DllImport("user32.dll")]
-    public static extern IntPtr GetDC(IntPtr hWnd);
-
-    [DllImport("user32.dll")]
-    public static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
-
-    [DllImport("user32.dll")]
-    public static extern int FillRect(IntPtr hDC, ref RECT lprc, IntPtr hbr);
-
-    [DllImport("user32.dll")]
-    public static extern int FrameRect(IntPtr hDC, ref RECT lprc, IntPtr hbr);
+    public static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    public static extern int DrawTextW(IntPtr hdc, string lpchText, int cchText, ref RECT lprc, uint format);
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool GetMonitorInfoW(IntPtr hMonitor, ref MONITORINFO lpmi);
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -372,49 +302,6 @@ internal static unsafe partial class NativeMethods
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     public static extern uint ExtractIconExW(string lpszFile, int nIconIndex, IntPtr* phiconLarge, IntPtr* phiconSmall, uint nIcons);
-
-    [DllImport("gdi32.dll")]
-    public static extern IntPtr CreateSolidBrush(uint color);
-
-    [DllImport("gdi32.dll")]
-    public static extern IntPtr CreatePen(int iStyle, int cWidth, uint color);
-
-    [DllImport("gdi32.dll")]
-    public static extern IntPtr SelectObject(IntPtr hdc, IntPtr h);
-
-    [DllImport("gdi32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool DeleteObject(IntPtr ho);
-
-    [DllImport("gdi32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool MoveToEx(IntPtr hdc, int x, int y, IntPtr lppt);
-
-    [DllImport("gdi32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool LineTo(IntPtr hdc, int x, int y);
-
-    [DllImport("gdi32.dll")]
-    public static extern int SetBkMode(IntPtr hdc, int mode);
-
-    [DllImport("gdi32.dll")]
-    public static extern uint SetTextColor(IntPtr hdc, uint color);
-
-    [DllImport("gdi32.dll")]
-    public static extern int GetDeviceCaps(IntPtr hdc, int index);
-
-    [DllImport("kernel32.dll")]
-    public static extern int MulDiv(int nNumber, int nNumerator, int nDenominator);
-
-    [DllImport("gdi32.dll", CharSet = CharSet.Unicode)]
-    public static extern IntPtr CreateFontW(
-        int cHeight, int cWidth, int cEscapement, int cOrientation, int cWeight,
-        uint bItalic, uint bUnderline, uint bStrikeOut, uint iCharSet,
-        uint iOutPrecision, uint iClipPrecision, uint iQuality, uint iPitchAndFamily, string pszFaceName);
-
-    [DllImport("gdi32.dll", CharSet = CharSet.Unicode)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool GetTextExtentPoint32W(IntPtr hdc, string lpString, int c, out SIZE psizl);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     public static extern IntPtr GetModuleHandleW(string? lpModuleName);

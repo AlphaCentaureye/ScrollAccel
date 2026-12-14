@@ -168,8 +168,24 @@ public static class SettingsStore
             Directory.CreateDirectory(directory);
 
         string tempPath = path + ".tmp";
-        string json = JsonSerializer.Serialize(settings, JsonOptions);
-        File.WriteAllText(tempPath, json);
-        File.Move(tempPath, path, overwrite: true);
+        try
+        {
+            string json = JsonSerializer.Serialize(settings, JsonOptions);
+            File.WriteAllText(tempPath, json);
+            File.Move(tempPath, path, overwrite: true);
+        }
+        catch
+        {
+            try
+            {
+                if (File.Exists(tempPath))
+                    File.Delete(tempPath);
+            }
+            catch
+            {
+                // Ignore cleanup failure
+            }
+            throw;
+        }
     }
 }

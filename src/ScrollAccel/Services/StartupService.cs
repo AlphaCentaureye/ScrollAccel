@@ -61,13 +61,14 @@ public static class StartupService
                 if (subKeyName.IndexOfAny(['\\', '/']) >= 0)
                     continue;
 
-                using var subKey = Registry.CurrentUser.OpenSubKey($@"{NotifyIconSettingsPath}\{subKeyName}", writable: true);
+                using var subKey = root.OpenSubKey(subKeyName, writable: true);
                 if (subKey is null) continue;
 
                 string? tooltip = subKey.GetValue("InitialTooltip") as string;
                 string? execPath = subKey.GetValue("ExecutablePath") as string;
 
-                bool matchesTooltip = string.Equals(tooltip, AppValueName, StringComparison.OrdinalIgnoreCase);
+                bool matchesTooltip = string.Equals(tooltip, AppValueName, StringComparison.OrdinalIgnoreCase) ||
+                                      string.Equals(tooltip, "ScrollAccel (Disabled)", StringComparison.OrdinalIgnoreCase);
                 bool matchesExec = !string.IsNullOrEmpty(execPath) &&
                                    execPath.EndsWith("\\" + exeName, StringComparison.OrdinalIgnoreCase);
 
