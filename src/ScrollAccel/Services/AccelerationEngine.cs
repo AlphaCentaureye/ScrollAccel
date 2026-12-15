@@ -106,7 +106,8 @@ internal sealed class AccelerationEngine
             ? Math.Clamp(settings.LinesPerWheelTick, 1.0, 10.0)
             : 1.0;
         double linesScrolled = notches * safeLinesPerWheelTick * multiplier;
-        double targetDelta = direction * linesScrolled * deltaPerLine;
+        int outputDirection = settings.InvertScroll ? -direction : direction;
+        double targetDelta = outputDirection * linesScrolled * deltaPerLine;
 
         return new ScrollComputeResult(targetDelta, _smoothedSpeed, multiplier, linesScrolled);
     }

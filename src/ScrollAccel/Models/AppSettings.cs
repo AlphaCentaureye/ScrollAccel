@@ -25,6 +25,7 @@ internal sealed class AppSettings : IEquatable<AppSettings>
     public double AccelerationCurve { get; set; } = 2.10;
     public double MaxAcceleration { get; set; } = 6.0;
     public int SpeedThreshold { get; set; } = 3;
+    public bool InvertScroll { get; set; }
 
     public bool EnableSmoothMomentum { get; set; } = true;
     public int GlideDurationMs { get; set; } = 200;
@@ -54,6 +55,7 @@ internal sealed class AppSettings : IEquatable<AppSettings>
         target.AccelerationCurve = AccelerationCurve;
         target.MaxAcceleration = MaxAcceleration;
         target.SpeedThreshold = SpeedThreshold;
+        target.InvertScroll = InvertScroll;
         target.EnableSmoothMomentum = EnableSmoothMomentum;
         target.GlideDurationMs = GlideDurationMs;
         target.IgnoreTrackpads = IgnoreTrackpads;
@@ -93,6 +95,7 @@ internal sealed class AppSettings : IEquatable<AppSettings>
             && RoundedEquals(AccelerationCurve, other.AccelerationCurve, 2)
             && RoundedEquals(MaxAcceleration, other.MaxAcceleration, 1)
             && SpeedThreshold == other.SpeedThreshold
+            && InvertScroll == other.InvertScroll
             && EnableSmoothMomentum == other.EnableSmoothMomentum
             && GlideDurationMs == other.GlideDurationMs
             && IgnoreTrackpads == other.IgnoreTrackpads
@@ -112,6 +115,7 @@ internal sealed class AppSettings : IEquatable<AppSettings>
         AddRoundedHash(ref hash, AccelerationCurve, 2);
         AddRoundedHash(ref hash, MaxAcceleration, 1);
         hash.Add(SpeedThreshold);
+        hash.Add(InvertScroll);
         hash.Add(EnableSmoothMomentum);
         hash.Add(GlideDurationMs);
         hash.Add(IgnoreTrackpads);

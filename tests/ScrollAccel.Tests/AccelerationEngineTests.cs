@@ -225,4 +225,32 @@ public sealed class AccelerationEngineTests
         Assert.True(double.IsFinite(r3.TargetDelta));
         Assert.True(r3.SpeedClicksPerSec >= r2.SpeedClicksPerSec);
     }
+
+    [Fact]
+    public void ProcessWheelTick_InvertScroll_NegatesTargetDeltaAndPreservesRampAndLinesScrolled()
+    {
+        var engine = new AccelerationEngine();
+        var settings = AppSettings.CreateDefaults();
+        settings.InvertScroll = true;
+        long freq = Stopwatch.Frequency;
+        long t0 = 100 * freq;
+
+        // Raw +120 (scroll up) -> inverted -40.0 delta, LinesScrolled stays positive
+        var r1 = engine.ProcessWheelTick(120, t0, freq, settings, 3);
+        Assert.Equal(1.0, r1.Multiplier, 5);
+        Assert.Equal(-40.0, r1.TargetDelta, 5);
+        Assert.Equal(1.0, r1.LinesScrolled, 5);
+
+        // Rapid second tick in same physical direction -> accelerates while staying inverted
+        var r2 = engine.ProcessWheelTick(120, t0 + (long)(0.05 * freq), freq, settings, 3);
+        Assert.True(r2.Multiplier > 1.0);
+        Assert.True(r2.TargetDelta < -40.0);
+        Assert.True(r2.LinesScrolled > 1.0);
+
+        // Physical direction reversal (-120) -> resets to 1.0x and emits +40.0
+        var r3 = engine.ProcessWheelTick(-120, t0 + (long)(0.08 * freq), freq, settings, 3);
+        Assert.Equal(1.0, r3.Multiplier, 5);
+        Assert.Equal(40.0, r3.TargetDelta, 5);
+        Assert.Equal(1.0, r3.LinesScrolled, 5);
+    }
 }

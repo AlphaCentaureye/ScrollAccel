@@ -195,6 +195,13 @@
                                                            GraphCurve="{DynamicResource GraphCurveBrush}"
                                                            GraphThresholdLine="{DynamicResource GraphThresholdLineBrush}"
                                                            GraphDot="{DynamicResource GraphDotBrush}" />
+
+                        <CheckBox x:Name="InvertScrollCheckBox"
+                                  Margin="0,10,0,0"
+                                  Style="{StaticResource AccentCheckBoxStyle}"
+                                  Content="Invert scroll direction"
+                                  Checked="OnControlValueChanged"
+                                  Unchecked="OnControlValueChanged" />
                     </StackPanel>
                 </GroupBox>
 

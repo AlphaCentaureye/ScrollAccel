@@ -277,4 +277,117 @@ public sealed class MouseHookServiceTests
         hook.UpdateSettings(finalOn);
         Assert.True(SpinWait.SpinUntil(() => hook.IsHookActive && classifier.IsRawInputRegisteredForTest, 2000));
     }
+
+    [Fact]
+    public unsafe void InvokeHookForTest_InvertScroll_EmitsInvertedDeltaAndUpdatesCleanly()
+    {
+        using var classifier = new DeviceClassifier(startRawInputListener: false, startActive: true);
+        int injectedTotal = 0;
+        var settings = new AppSettings
+        {
+            Enabled = true,
+            EnableSmoothMomentum = false,
+            GlideDurationMs = 0,
+            LinesPerWheelTick = 1.0,
+            InvertScroll = true,
+            TestInputMode = TestInputMode.ForceExternalMouse,
+            IgnoreTrackpads = true
+        };
+
+        using var hook = new MouseHookService(
+            settings,
+            classifier,
+            delta => Interlocked.Add(ref injectedTotal, delta),
+            startHookThread: false);
+        hook.SetMouseWheelRoutingForTest(NativeMethods.MOUSEWHEEL_ROUTING_MOUSE_POS);
+
+        var tick = new NativeMethods.MSLLHOOKSTRUCT
+        {
+            Pt = new NativeMethods.POINT { X = -99999, Y = -99999 },
+            MouseData = unchecked((uint)(120 << 16))
+        };
+
+        Assert.Equal((IntPtr)1, hook.InvokeHookForTest(0, NativeMethods.WM_MOUSEWHEEL, (IntPtr)(&tick)));
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref injectedTotal) < 0, 3000));
+
+        Interlocked.Exchange(ref injectedTotal, 0);
+        settings.InvertScroll = false;
+        hook.UpdateSettings(settings);
+
+        Assert.Equal((IntPtr)1, hook.InvokeHookForTest(0, NativeMethods.WM_MOUSEWHEEL, (IntPtr)(&tick)));
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref injectedTotal) > 0, 3000));
+    }
+
+    [Fact]
+    public void IsWindowAccessible_InvalidWindowHandle_DoesNotPopulateTargetCache()
+    {
+        using var classifier = new DeviceClassifier(startRawInputListener: false, startActive: false);
+        var settings = AppSettings.CreateDefaults();
+        settings.Enabled = false;
+
+        using var hook = new MouseHookService(settings, classifier, _ => { }, startHookThread: false);
+
+        var invalidHwnd = new IntPtr(-12345);
+        Assert.True(hook.IsWindowAccessibleForTest(invalidHwnd, Stopwatch.GetTimestamp()));
+        Assert.Equal(IntPtr.Zero, hook.CachedTargetHwndForTest);
+    }
+
+    [Fact]
+    public unsafe void UpdateSettings_ConcurrentDisableAndInvertDuringHook_LeavesNoPendingMomentumWhenDisabled()
+    {
+        using var classifier = new DeviceClassifier(startRawInputListener: false, startActive: true);
+        var settings = new AppSettings
+        {
+            Enabled = true,
+            EnableSmoothMomentum = true,
+            GlideDurationMs = 200,
+            LinesPerWheelTick = 2.0,
+            TestInputMode = TestInputMode.ForceExternalMouse
+        };
+
+        using var hook = new MouseHookService(settings, classifier, _ => { }, startHookThread: false);
+        hook.SetMouseWheelRoutingForTest(NativeMethods.MOUSEWHEEL_ROUTING_MOUSE_POS);
+
+        using var stop = new CancellationTokenSource();
+        var toggleTask = Task.Run(() =>
+        {
+            bool enabled = true;
+            bool invert = false;
+            while (!stop.IsCancellationRequested)
+            {
+                enabled = !enabled;
+                invert = !invert;
+                var next = settings.Clone();
+                next.Enabled = enabled;
+                next.InvertScroll = invert;
+                hook.UpdateSettings(next);
+                Thread.Yield();
+            }
+        });
+
+        try
+        {
+            var tick = new NativeMethods.MSLLHOOKSTRUCT
+            {
+                Pt = new NativeMethods.POINT { X = -99999, Y = -99999 },
+                MouseData = unchecked((uint)(120 << 16))
+            };
+
+            for (int i = 0; i < 200; i++)
+            {
+                _ = hook.InvokeHookForTest(0, NativeMethods.WM_MOUSEWHEEL, (IntPtr)(&tick));
+            }
+        }
+        finally
+        {
+            stop.Cancel();
+            toggleTask.GetAwaiter().GetResult();
+        }
+
+        var finalOff = settings.Clone();
+        finalOff.Enabled = false;
+        hook.UpdateSettings(finalOff);
+
+        Assert.True(SpinWait.SpinUntil(() => hook.IsSmoothWorkerIdleForTest, 2000));
+    }
 }

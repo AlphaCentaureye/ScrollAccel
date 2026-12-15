@@ -144,7 +144,7 @@ internal sealed class AccelerationGraphControl : FrameworkElement
 
         double w = ActualWidth;
         double h = ActualHeight;
-        if (w < 40 || h < 30) return;
+        if (!double.IsFinite(w) || !double.IsFinite(h) || w < 40 || h < 30) return;
 
         var backgroundBrush = GraphBackground ?? Brushes.Transparent;
         var borderBrush = GraphBorder ?? Brushes.Gray;

@@ -380,6 +380,8 @@ internal partial class TrayContextMenuWindow : Window
         if (!row.Entry.HasSubmenu || row.Entry.SubmenuItems is null)
             return;
 
+        CancelPendingSubmenuTimer();
+
         if (_childSubmenu is not null && ReferenceEquals(_childSubmenu._entries, row.Entry.SubmenuItems))
             return;
 
@@ -472,11 +474,13 @@ internal partial class TrayContextMenuWindow : Window
 
             case Key.Down:
                 e.Handled = true;
+                CancelPendingSubmenuTimer();
                 SetHighlightedIndex((_highlightedIndex + 1) % _interactiveRows.Count);
                 break;
 
             case Key.Up:
                 e.Handled = true;
+                CancelPendingSubmenuTimer();
                 int prev = _highlightedIndex <= 0 ? _interactiveRows.Count - 1 : _highlightedIndex - 1;
                 SetHighlightedIndex(prev);
                 break;
@@ -485,6 +489,7 @@ internal partial class TrayContextMenuWindow : Window
                 if (_highlightedIndex >= 0 && _interactiveRows[_highlightedIndex].Entry.HasSubmenu)
                 {
                     e.Handled = true;
+                    CancelPendingSubmenuTimer();
                     OpenSubmenuForRow(_interactiveRows[_highlightedIndex]);
                     if (_childSubmenu is not null)
                     {
@@ -498,6 +503,7 @@ internal partial class TrayContextMenuWindow : Window
                 if (_parentMenu is not null)
                 {
                     e.Handled = true;
+                    CancelPendingSubmenuTimer();
                     _parentMenu.CloseChildSubmenuOnly();
                 }
                 break;
@@ -507,10 +513,17 @@ internal partial class TrayContextMenuWindow : Window
                 if (_highlightedIndex >= 0)
                 {
                     e.Handled = true;
+                    CancelPendingSubmenuTimer();
                     InvokeRow(_interactiveRows[_highlightedIndex]);
                 }
                 break;
         }
+    }
+
+    private void CancelPendingSubmenuTimer()
+    {
+        _submenuTimer.Stop();
+        _pendingSubmenuRow = null;
     }
 
     private void OnWindowMouseLeave(object? sender, MouseEventArgs e)

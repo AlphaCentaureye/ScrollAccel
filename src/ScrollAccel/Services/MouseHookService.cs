@@ -135,6 +135,7 @@ internal sealed unsafe class MouseHookService : IDisposable
             if (IsDisposed)
                 return;
 
+            bool wasInvertScroll = Volatile.Read(ref _settings).InvertScroll;
             int targetEnabled = normalized.Enabled ? 1 : 0;
             Volatile.Write(ref _settings, normalized);
             bool wasEnabled = Interlocked.Exchange(ref _desiredEnabled, targetEnabled) != 0;
@@ -148,9 +149,10 @@ internal sealed unsafe class MouseHookService : IDisposable
             }
             else
             {
-                if (!wasEnabled)
+                bool invertChanged = wasInvertScroll != normalized.InvertScroll;
+                if (!wasEnabled || invertChanged)
                     Volatile.Write(ref _engineResetPending, 1);
-                if (!normalized.EnableSmoothMomentum || normalized.GlideDurationMs <= 0)
+                if (!normalized.EnableSmoothMomentum || normalized.GlideDurationMs <= 0 || invertChanged)
                     _smoothWorker.CancelPending();
             }
 
@@ -368,6 +370,8 @@ internal sealed unsafe class MouseHookService : IDisposable
             if (IsDisposed || Volatile.Read(ref _desiredEnabled) == 0)
                 return NativeMethods.CallNextHookEx(hookHandle, nCode, wParam, lParam);
 
+            bool effectiveInvert = settings.InvertScroll;
+            double targetDelta = result.TargetDelta;
             bool enableSmoothMomentum = settings.EnableSmoothMomentum;
             int glideDurationMs = settings.GlideDurationMs;
             if (Volatile.Read(ref _settingsGeneration) != genBefore)
@@ -375,17 +379,40 @@ internal sealed unsafe class MouseHookService : IDisposable
                 AppSettings latest = Volatile.Read(ref _settings);
                 if (!latest.Enabled)
                     return NativeMethods.CallNextHookEx(hookHandle, nCode, wParam, lParam);
+                if (latest.InvertScroll != effectiveInvert)
+                {
+                    targetDelta = -targetDelta;
+                    effectiveInvert = latest.InvertScroll;
+                }
                 enableSmoothMomentum = latest.EnableSmoothMomentum;
                 glideDurationMs = latest.GlideDurationMs;
             }
 
+            bool submittedSmooth = enableSmoothMomentum && glideDurationMs > 0;
             _smoothWorker.Submit(
-                result.TargetDelta,
+                targetDelta,
                 enableSmoothMomentum,
                 glideDurationMs,
                 result.SpeedClicksPerSec);
 
-            if (InputObserved is not null)
+            if (IsDisposed || Volatile.Read(ref _desiredEnabled) == 0)
+            {
+                _smoothWorker.CancelPending();
+                return NativeMethods.CallNextHookEx(hookHandle, nCode, wParam, lParam);
+            }
+
+            if (Volatile.Read(ref _settingsGeneration) != genBefore)
+            {
+                AppSettings postSubmitSettings = Volatile.Read(ref _settings);
+                if (!postSubmitSettings.Enabled ||
+                    postSubmitSettings.InvertScroll != effectiveInvert ||
+                    (submittedSmooth && (!postSubmitSettings.EnableSmoothMomentum || postSubmitSettings.GlideDurationMs <= 0)))
+                {
+                    _smoothWorker.CancelPending();
+                }
+            }
+
+            if (!IsDisposed && Volatile.Read(ref _desiredEnabled) != 0 && InputObserved is not null)
             {
                 PublishObservation(new ScrollInputObservation(
                     IsTrackpad: isTrackpad,
@@ -463,10 +490,10 @@ internal sealed unsafe class MouseHookService : IDisposable
         }
 
         if (NativeMethods.GetWindowThreadProcessId(hwnd, out uint targetPid) == 0)
-            targetPid = 0;
+            return true;
 
         bool accessible;
-        if (targetPid == 0 || targetPid == _currentPid)
+        if (targetPid == _currentPid)
         {
             accessible = true;
         }
@@ -481,6 +508,13 @@ internal sealed unsafe class MouseHookService : IDisposable
         cachedAccessible = accessible;
         return accessible;
     }
+
+    internal bool IsSmoothWorkerIdleForTest => _smoothWorker.IsIdleForTest;
+
+    internal bool IsWindowAccessibleForTest(IntPtr hwnd, long now) =>
+        IsWindowAccessible(hwnd, now, ref _cachedTargetHwnd, ref _cachedTargetTicks, ref _cachedTargetAccessible);
+
+    internal IntPtr CachedTargetHwndForTest => _cachedTargetHwnd;
 
     internal void SeedPidCacheForTest(uint targetPid, long ticks, bool accessible) =>
         StorePidAccessCache(targetPid, ticks, accessible);
@@ -602,7 +636,7 @@ internal sealed unsafe class MouseHookService : IDisposable
 
         try
         {
-            byte* buffer = stackalloc byte[128];
+            ulong* buffer = stackalloc ulong[16];
             if (!NativeMethods.GetTokenInformation(hToken, NativeMethods.TokenIntegrityLevel, buffer, 128, out uint len) ||
                 len < (uint)sizeof(NativeMethods.TOKEN_MANDATORY_LABEL))
             {

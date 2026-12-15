@@ -634,4 +634,181 @@ public sealed class WpfLifecycleAndDpiTests
             }
         });
     }
+
+    [Fact]
+    public void MainWindow_InvertScrollCheckBox_LoadsDirtiesAppliesAndSyncs()
+    {
+        StaTestHost.Run(() =>
+        {
+            AppSettings? applied = null;
+            var settings = AppSettings.CreateDefaults();
+            var window = new MainWindow(settings, updated => applied = updated.Clone());
+            try
+            {
+                window.Show();
+                Dispatcher.CurrentDispatcher.Invoke(() => { }, DispatcherPriority.Loaded);
+
+                var invertBox = (CheckBox)window.FindName("InvertScrollCheckBox")!;
+                var unappliedText = (TextBlock)window.FindName("UnappliedChangesText")!;
+                Assert.False(invertBox.IsChecked == true);
+                Assert.Equal(Visibility.Collapsed, unappliedText.Visibility);
+
+                invertBox.IsChecked = true;
+                Assert.Equal(Visibility.Visible, unappliedText.Visibility);
+
+                var applyMethod = typeof(MainWindow).GetMethod("OnApplyClicked", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                applyMethod.Invoke(window, [window, new RoutedEventArgs()]);
+                Assert.NotNull(applied);
+                Assert.True(applied!.InvertScroll);
+                Assert.Equal(Visibility.Collapsed, unappliedText.Visibility);
+
+                var synced = applied.Clone();
+                synced.InvertScroll = false;
+                window.SyncAppliedSettings(synced);
+                Assert.False(invertBox.IsChecked == true);
+                Assert.Equal(Visibility.Collapsed, unappliedText.Visibility);
+            }
+            finally
+            {
+                window.Close();
+            }
+        });
+    }
+
+    [Fact]
+    public void TrayIconService_ContextMenu_IncludesInvertScrollAndTogglesSetting()
+    {
+        StaTestHost.Run(() =>
+        {
+            var settings = AppSettings.CreateDefaults();
+            using var service = new TrayIconService(settings);
+
+            var entries = service.BuildContextMenuEntries();
+            var invertEntry = entries.FirstOrDefault(e => e.Text == "Invert scroll direction");
+            Assert.NotNull(invertEntry);
+            Assert.False(invertEntry!.IsChecked);
+
+            ToggleSettingEventArgs? captured = null;
+            service.ToggleSettingRequested += (_, args) => captured = args;
+
+            invertEntry.OnClick?.Invoke();
+            Assert.NotNull(captured);
+
+            var updated = settings.Clone();
+            captured!.Mutator(updated);
+            Assert.True(updated.InvertScroll);
+
+            service.UpdateState(updated);
+            var updatedEntries = service.BuildContextMenuEntries();
+            var updatedInvertEntry = updatedEntries.First(e => e.Text == "Invert scroll direction");
+            Assert.True(updatedInvertEntry.IsChecked);
+        });
+    }
+
+    [Fact]
+    public void TrayContextMenuWindow_HoverAwayThenKeyboardRight_KeepsSubmenuOpenPastTimer()
+    {
+        StaTestHost.Run(() =>
+        {
+            var entries = new TrayMenuEntry[]
+            {
+                new() { Text = "Settings..." },
+                new()
+                {
+                    Text = "Theme",
+                    SubmenuItems =
+                    [
+                        new() { Text = "Dark", IsChecked = true },
+                        new() { Text = "Light" }
+                    ]
+                }
+            };
+
+            var menu = new TrayContextMenuWindow(entries, isDark: true);
+            try
+            {
+                menu.ShowAtCursor();
+
+                var itemsPanel = (StackPanel)menu.FindName("ItemsPanel")!;
+                var settingsRow = (Border)itemsPanel.Children[0];
+                var themeRow = (Border)itemsPanel.Children[1];
+
+                // Hover Theme (arms submenu open timer), then move to Settings... (arms 110ms close timer)
+                themeRow.RaiseEvent(new MouseEventArgs(Mouse.PrimaryDevice, 0) { RoutedEvent = UIElement.MouseEnterEvent });
+                settingsRow.RaiseEvent(new MouseEventArgs(Mouse.PrimaryDevice, 0) { RoutedEvent = UIElement.MouseEnterEvent });
+
+                var source = PresentationSource.FromVisual(menu)!;
+                menu.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, source, 0, Key.Down) { RoutedEvent = UIElement.PreviewKeyDownEvent });
+                menu.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, source, 0, Key.Right) { RoutedEvent = UIElement.PreviewKeyDownEvent });
+
+                Assert.NotNull(menu.ChildSubmenuForTest);
+
+                // Pump dispatcher past the 110ms submenu timer interval
+                var frame = new DispatcherFrame();
+                var waitTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(200) };
+                waitTimer.Tick += (_, _) =>
+                {
+                    waitTimer.Stop();
+                    frame.Continue = false;
+                };
+                waitTimer.Start();
+                Dispatcher.PushFrame(frame);
+
+                Assert.NotNull(menu.ChildSubmenuForTest);
+                Assert.True(menu.ChildSubmenuForTest!.IsVisible);
+            }
+            finally
+            {
+                menu.CloseMenuTree();
+            }
+        });
+    }
+
+    [Fact]
+    public void AccelerationGraphControl_NonFiniteWidthAndUnarrangedRender_DoNotThrow()
+    {
+        StaTestHost.Run(() =>
+        {
+            var graph = new AccelerationGraphControl
+            {
+                Width = double.NaN,
+                Height = double.NaN
+            };
+
+            var drawingGroup = new DrawingGroup();
+            using (var dc = drawingGroup.Open())
+            {
+                var onRender = typeof(AccelerationGraphControl).GetMethod("OnRender", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                onRender.Invoke(graph, [dc]);
+            }
+
+            graph.Measure(new Size(320, 96));
+            graph.Arrange(new Rect(0, 0, 320, 96));
+
+            var rtb = new System.Windows.Media.Imaging.RenderTargetBitmap(320, 96, 96, 96, PixelFormats.Pbgra32);
+            rtb.Render(graph);
+            Assert.Equal(320, rtb.PixelWidth);
+        });
+    }
+
+    [Fact]
+    public void MouseHookService_IsWindowAccessible_CachesValidHwnd()
+    {
+        StaTestHost.Run(() =>
+        {
+            var parameters = new System.Windows.Interop.HwndSourceParameters("ScrollAccel.TestWindow")
+            {
+                Width = 1,
+                Height = 1
+            };
+            using var hwndSource = new System.Windows.Interop.HwndSource(parameters);
+            using var classifier = new DeviceClassifier(startRawInputListener: false, startActive: false);
+            var settings = AppSettings.CreateDefaults();
+            settings.Enabled = false;
+            using var hook = new MouseHookService(settings, classifier, _ => { }, startHookThread: false);
+
+            Assert.True(hook.IsWindowAccessibleForTest(hwndSource.Handle, System.Diagnostics.Stopwatch.GetTimestamp()));
+            Assert.Equal(hwndSource.Handle, hook.CachedTargetHwndForTest);
+        });
+    }
 }

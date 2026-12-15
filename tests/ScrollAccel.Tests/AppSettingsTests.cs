@@ -41,6 +41,7 @@ public sealed class AppSettingsTests
                 AccelerationCurve = 4.25,
                 MaxAcceleration = 11.5,
                 SpeedThreshold = 5,
+                InvertScroll = true,
                 EnableSmoothMomentum = false,
                 GlideDurationMs = 150,
                 IgnoreTrackpads = true,
@@ -55,6 +56,7 @@ public sealed class AppSettingsTests
             string json = File.ReadAllText(filePath);
             Assert.Contains("\"Theme\": \"Light\"", json, StringComparison.Ordinal);
             Assert.Contains("\"TestInputMode\": \"ForceExternalMouse\"", json, StringComparison.Ordinal);
+            Assert.Contains("\"InvertScroll\": true", json, StringComparison.Ordinal);
 
             var loaded = SettingsStore.Load(filePath);
 
@@ -298,6 +300,25 @@ public sealed class AppSettingsTests
         Assert.Equal(sNegZero.GetHashCode(), sPosZero.GetHashCode());
 
         static double BitIncrement(double x) => Math.BitIncrement(x);
+    }
+
+    [Fact]
+    public void InvertScroll_DefaultsToFalse_AndParticipatesInEqualityAndClone()
+    {
+        var defaults = AppSettings.CreateDefaults();
+        Assert.False(defaults.InvertScroll);
+
+        var inverted = defaults.Clone();
+        inverted.InvertScroll = true;
+
+        Assert.False(defaults.Equals(inverted));
+        Assert.False(inverted.Equals(defaults));
+
+        var copy = AppSettings.CreateDefaults();
+        inverted.CopyTo(copy);
+        Assert.True(copy.InvertScroll);
+        Assert.Equal(inverted, copy);
+        Assert.Equal(inverted.GetHashCode(), copy.GetHashCode());
     }
 
     [Fact]

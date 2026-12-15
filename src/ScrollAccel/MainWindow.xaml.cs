@@ -319,6 +319,7 @@ internal partial class MainWindow : Window
             AccelCurveSlider.Value = settings.AccelerationCurve;
             MaxAccelSlider.Value = settings.MaxAcceleration;
             SpeedThresholdSlider.Value = settings.SpeedThreshold;
+            InvertScrollCheckBox.IsChecked = settings.InvertScroll;
 
             SmoothMomentumCheckBox.IsChecked = settings.EnableSmoothMomentum;
             GlideDurationSlider.Value = settings.GlideDurationMs;
@@ -386,6 +387,7 @@ internal partial class MainWindow : Window
             AccelerationCurve = AccelCurveSlider.Value,
             MaxAcceleration = MaxAccelSlider.Value,
             SpeedThreshold = (int)Math.Round(SpeedThresholdSlider.Value),
+            InvertScroll = InvertScrollCheckBox.IsChecked == true,
             EnableSmoothMomentum = SmoothMomentumCheckBox.IsChecked == true,
             GlideDurationMs = (int)Math.Round(GlideDurationSlider.Value),
             IgnoreTrackpads = IgnoreTrackpadsCheckBox.IsChecked == true,
@@ -442,6 +444,7 @@ internal partial class MainWindow : Window
             || Math.Abs(curve - _appliedSettings.AccelerationCurve) >= 0.001
             || Math.Abs(maxAccel - _appliedSettings.MaxAcceleration) >= 0.001
             || threshold != _appliedSettings.SpeedThreshold
+            || (InvertScrollCheckBox.IsChecked == true) != _appliedSettings.InvertScroll
             || (SmoothMomentumCheckBox.IsChecked == true) != _appliedSettings.EnableSmoothMomentum
             || glideMs != _appliedSettings.GlideDurationMs
             || (IgnoreTrackpadsCheckBox.IsChecked == true) != _appliedSettings.IgnoreTrackpads

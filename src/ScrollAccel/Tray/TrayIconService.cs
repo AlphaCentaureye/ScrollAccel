@@ -232,6 +232,20 @@ internal sealed unsafe class TrayIconService : IDisposable
 
         CloseActiveMenu();
 
+        TrayMenuEntry[] entries = BuildContextMenuEntries();
+
+        var menu = new TrayContextMenuWindow(entries, _isDarkTheme);
+        menu.Closed += (_, _) =>
+        {
+            if (ReferenceEquals(_activeMenu, menu))
+                _activeMenu = null;
+        };
+        _activeMenu = menu;
+        menu.ShowAtCursor();
+    }
+
+    internal TrayMenuEntry[] BuildContextMenuEntries()
+    {
         var themeSubmenu = new TrayMenuEntry[]
         {
             new()
@@ -254,8 +268,8 @@ internal sealed unsafe class TrayIconService : IDisposable
             }
         };
 
-        var entries = new TrayMenuEntry[]
-        {
+        return
+        [
             new()
             {
                 Text = "Settings...",
@@ -274,6 +288,12 @@ internal sealed unsafe class TrayIconService : IDisposable
                 Text = "Smooth scroll momentum",
                 IsChecked = _state.EnableSmoothMomentum,
                 OnClick = () => ToggleSettingRequested?.Invoke(this, new ToggleSettingEventArgs(s => s.EnableSmoothMomentum = !s.EnableSmoothMomentum))
+            },
+            new()
+            {
+                Text = "Invert scroll direction",
+                IsChecked = _state.InvertScroll,
+                OnClick = () => ToggleSettingRequested?.Invoke(this, new ToggleSettingEventArgs(s => s.InvertScroll = !s.InvertScroll))
             },
             new()
             {
@@ -299,16 +319,7 @@ internal sealed unsafe class TrayIconService : IDisposable
                 Text = "Exit ScrollAccel",
                 OnClick = () => ExitRequested?.Invoke(this, EventArgs.Empty)
             }
-        };
-
-        var menu = new TrayContextMenuWindow(entries, _isDarkTheme);
-        menu.Closed += (_, _) =>
-        {
-            if (ReferenceEquals(_activeMenu, menu))
-                _activeMenu = null;
-        };
-        _activeMenu = menu;
-        menu.ShowAtCursor();
+        ];
     }
 
     private void CloseActiveMenu()
