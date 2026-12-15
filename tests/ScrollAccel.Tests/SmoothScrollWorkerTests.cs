@@ -79,4 +79,21 @@ public sealed class SmoothScrollWorkerTests
         worker.Dispose();
         await submitTask;
     }
+
+    [Fact]
+    public void Submit_DirectMode_DirectionReversalClearsPriorRemainder()
+    {
+        int totalEmitted = 0;
+        using var worker = new SmoothScrollWorker(delta => Interlocked.Add(ref totalEmitted, delta));
+
+        // 0.9 stays buffered as remainder; reversing direction should discard it rather than offsetting -120 to -119
+        worker.Submit(0.9, enableSmoothMomentum: false, glideDurationMs: 0);
+        worker.Submit(-120.0, enableSmoothMomentum: false, glideDurationMs: 0);
+
+        var deadline = DateTime.UtcNow.AddSeconds(2);
+        while (Volatile.Read(ref totalEmitted) > -120 && DateTime.UtcNow < deadline)
+            Thread.Sleep(10);
+
+        Assert.Equal(-120, Volatile.Read(ref totalEmitted));
+    }
 }

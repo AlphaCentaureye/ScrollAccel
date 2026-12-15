@@ -24,7 +24,7 @@ public sealed unsafe class TrayIconService : IDisposable
     private long _lastMenuRequestTicks;
     private bool _isDarkTheme;
     private bool _iconAdded;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public event Action? OpenSettingsRequested;
     public event Action<Action<AppSettings>>? ToggleSettingRequested;
@@ -72,8 +72,12 @@ public sealed unsafe class TrayIconService : IDisposable
             int mouseMsg = unchecked((int)(lParam.ToInt64() & 0xFFFF));
             if (mouseMsg == NativeMethods.WM_LBUTTONUP)
             {
-                CloseActiveMenu();
-                OpenSettingsRequested?.Invoke();
+                WpfApplication.Current?.Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
+                {
+                    if (_disposed) return;
+                    CloseActiveMenu();
+                    OpenSettingsRequested?.Invoke();
+                });
                 handled = true;
             }
             else if (mouseMsg is NativeMethods.WM_RBUTTONUP or NativeMethods.WM_CONTEXTMENU)
@@ -120,7 +124,12 @@ public sealed unsafe class TrayIconService : IDisposable
         data.SzTip[len] = '\0';
 
         bool ok = NativeMethods.Shell_NotifyIconW(isModify ? NativeMethods.NIM_MODIFY : NativeMethods.NIM_ADD, ref data);
-        if (ok && !isModify)
+        if (!ok && isModify)
+        {
+            _iconAdded = false;
+            ok = NativeMethods.Shell_NotifyIconW(NativeMethods.NIM_ADD, ref data);
+        }
+        if (ok)
             _iconAdded = true;
     }
 

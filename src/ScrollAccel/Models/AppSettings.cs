@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.IO;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -103,9 +104,9 @@ public sealed class AppSettings : IEquatable<AppSettings>
     public override int GetHashCode()
     {
         var hash = new HashCode();
-        hash.Add(LinesPerWheelTick);
-        hash.Add(AccelerationCurve);
-        hash.Add(MaxAcceleration);
+        hash.Add(Math.Round(LinesPerWheelTick, 1));
+        hash.Add(Math.Round(AccelerationCurve, 2));
+        hash.Add(Math.Round(MaxAcceleration, 1));
         hash.Add(SpeedThreshold);
         hash.Add(EnableSmoothMomentum);
         hash.Add(GlideDurationMs);
@@ -119,16 +120,21 @@ public sealed class AppSettings : IEquatable<AppSettings>
     }
 }
 
+[JsonSourceGenerationOptions(WriteIndented = true, UseStringEnumConverter = true)]
+[JsonSerializable(typeof(AppSettings))]
+internal sealed partial class AppSettingsJsonContext : JsonSerializerContext
+{
+}
+
 public static class SettingsStore
 {
     private const long MaxSettingsFileBytes = 64 * 1024;
 
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        WriteIndented = true,
-        MaxDepth = 8,
-        Converters = { new JsonStringEnumConverter() }
-    };
+    private static readonly AppSettingsJsonContext JsonContext = new(
+        new JsonSerializerOptions(AppSettingsJsonContext.Default.Options)
+        {
+            MaxDepth = 8
+        });
 
     public static string DefaultFilePath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -140,17 +146,43 @@ public static class SettingsStore
         path ??= DefaultFilePath;
         try
         {
-            var fileInfo = new FileInfo(path);
-            if (!fileInfo.Exists || fileInfo.Length > MaxSettingsFileBytes)
+            using var fs = new FileStream(
+                path,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.Read,
+                bufferSize: 4096,
+                FileOptions.SequentialScan);
+
+            if (fs.Length == 0 || fs.Length > MaxSettingsFileBytes)
                 return AppSettings.CreateDefaults();
 
-            string json = File.ReadAllText(path);
-            var loaded = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions);
-            if (loaded is null)
-                return AppSettings.CreateDefaults();
+            byte[] buffer = ArrayPool<byte>.Shared.Rent((int)MaxSettingsFileBytes + 1);
+            try
+            {
+                int totalRead = 0;
+                while (totalRead <= MaxSettingsFileBytes)
+                {
+                    int read = fs.Read(buffer, totalRead, (int)MaxSettingsFileBytes + 1 - totalRead);
+                    if (read == 0)
+                        break;
+                    totalRead += read;
+                }
 
-            loaded.Normalize();
-            return loaded;
+                if (totalRead == 0 || totalRead > MaxSettingsFileBytes)
+                    return AppSettings.CreateDefaults();
+
+                var loaded = JsonSerializer.Deserialize(buffer.AsSpan(0, totalRead), JsonContext.AppSettings);
+                if (loaded is null)
+                    return AppSettings.CreateDefaults();
+
+                loaded.Normalize();
+                return loaded;
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
         }
         catch
         {
@@ -167,11 +199,13 @@ public static class SettingsStore
         if (!string.IsNullOrEmpty(directory))
             Directory.CreateDirectory(directory);
 
-        string tempPath = path + ".tmp";
+        string tempPath = $"{path}.{Guid.NewGuid():N}.tmp";
         try
         {
-            string json = JsonSerializer.Serialize(settings, JsonOptions);
-            File.WriteAllText(tempPath, json);
+            using (var fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                JsonSerializer.Serialize(fs, settings, JsonContext.AppSettings);
+            }
             File.Move(tempPath, path, overwrite: true);
         }
         catch

@@ -26,18 +26,35 @@ public static class StartupService
     {
         try
         {
-            using var key = Registry.CurrentUser.CreateSubKey(RunKeyPath, writable: true);
-            if (key is null) return;
-
             if (enable)
             {
                 string? exePath = Environment.ProcessPath;
-                if (string.IsNullOrEmpty(exePath)) return;
-                key.SetValue(AppValueName, $"\"{exePath}\" --tray", RegistryValueKind.String);
+                if (string.IsNullOrEmpty(exePath) || !exePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                    return;
+
+                string expected = $"\"{exePath}\" --tray";
+                using (var readKey = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: false))
+                {
+                    if (readKey?.GetValue(AppValueName) is string current &&
+                        string.Equals(current, expected, StringComparison.Ordinal))
+                    {
+                        return;
+                    }
+                }
+
+                using var key = Registry.CurrentUser.CreateSubKey(RunKeyPath, writable: true);
+                key?.SetValue(AppValueName, expected, RegistryValueKind.String);
             }
             else
             {
-                key.DeleteValue(AppValueName, throwOnMissingValue: false);
+                using (var readKey = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: false))
+                {
+                    if (readKey?.GetValue(AppValueName) is null)
+                        return;
+                }
+
+                using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: true);
+                key?.DeleteValue(AppValueName, throwOnMissingValue: false);
             }
         }
         catch
@@ -61,20 +78,32 @@ public static class StartupService
                 if (subKeyName.IndexOfAny(['\\', '/']) >= 0)
                     continue;
 
-                using var subKey = root.OpenSubKey(subKeyName, writable: true);
-                if (subKey is null) continue;
-
-                string? tooltip = subKey.GetValue("InitialTooltip") as string;
-                string? execPath = subKey.GetValue("ExecutablePath") as string;
-
-                bool matchesTooltip = string.Equals(tooltip, AppValueName, StringComparison.OrdinalIgnoreCase) ||
-                                      string.Equals(tooltip, "ScrollAccel (Disabled)", StringComparison.OrdinalIgnoreCase);
-                bool matchesExec = !string.IsNullOrEmpty(execPath) &&
-                                   execPath.EndsWith("\\" + exeName, StringComparison.OrdinalIgnoreCase);
-
-                if (matchesTooltip || matchesExec)
+                bool needsUpdate;
+                using (var readSubKey = root.OpenSubKey(subKeyName, writable: false))
                 {
-                    subKey.SetValue("IsPromoted", targetPromoted, RegistryValueKind.DWord);
+                    if (readSubKey is null) continue;
+
+                    string? tooltip = readSubKey.GetValue("InitialTooltip") as string;
+                    string? execPath = readSubKey.GetValue("ExecutablePath") as string;
+
+                    bool matchesTooltip = string.Equals(tooltip, AppValueName, StringComparison.OrdinalIgnoreCase) ||
+                                          string.Equals(tooltip, "ScrollAccel (Disabled)", StringComparison.OrdinalIgnoreCase);
+                    bool matchesExec = !string.IsNullOrEmpty(execPath) &&
+                                       execPath.EndsWith("\\" + exeName, StringComparison.OrdinalIgnoreCase);
+
+                    if (!matchesTooltip && !matchesExec)
+                        continue;
+
+                    if (readSubKey.GetValue("IsPromoted") is int currentPromoted && currentPromoted == targetPromoted)
+                        continue;
+
+                    needsUpdate = true;
+                }
+
+                if (needsUpdate)
+                {
+                    using var writeSubKey = root.OpenSubKey(subKeyName, writable: true);
+                    writeSubKey?.SetValue("IsPromoted", targetPromoted, RegistryValueKind.DWord);
                 }
             }
         }

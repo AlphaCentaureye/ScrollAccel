@@ -49,6 +49,14 @@ public sealed class AccelerationGraphControl : FrameworkElement
 
     private static readonly Typeface AxisTypeface = new(new FontFamily("Consolas"), FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
     private static readonly DashStyle ThresholdDashStyle = CreateFrozenDashStyle();
+    private static readonly (double Value, string Label)[] YTicks = [(12.0, "12x"), (6.0, "6x"), (1.0, "1x")];
+    private static readonly (double Value, string Label, bool AlignRight)[] XTicks =
+    [
+        (0.0, "0", false),
+        (5.0, "5", false),
+        (10.0, "10", false),
+        (15.0, "15 clicks/s", true)
+    ];
 
     private Brush? _cachedBorderBrush;
     private Pen? _cachedBorderPen;
@@ -58,6 +66,10 @@ public sealed class AccelerationGraphControl : FrameworkElement
     private Pen? _cachedDashedPen;
     private Brush? _cachedCurveBrush;
     private Pen? _cachedCurvePen;
+    private Brush? _cachedAxisBrush;
+    private double _cachedDpiScale;
+    private FormattedText[]? _cachedYTickTexts;
+    private FormattedText[]? _cachedXTickTexts;
 
     public double AccelerationCurve
     {
@@ -144,23 +156,15 @@ public sealed class AccelerationGraphControl : FrameworkElement
 
         var gridPen = GetOrCreatePen(GraphGrid, ref _cachedGridBrush, ref _cachedGridPen, 1.0, dashed: false, rounded: false);
         double dpiScale = VisualTreeHelper.GetDpi(this).PixelsPerDip;
+        EnsureAxisTextCache(GraphAxisText, dpiScale);
 
         // Horizontal Y-axis gridlines & labels: 12x, 6x, 1x
-        double[] yTicks = [12.0, 6.0, 1.0];
-        foreach (double yVal in yTicks)
+        for (int i = 0; i < YTicks.Length; i++)
         {
-            double y = Math.Round(MapY(yVal)) + 0.5;
+            double y = Math.Round(MapY(YTicks[i].Value)) + 0.5;
             dc.DrawLine(gridPen, new Point(padLeft, y), new Point(padLeft + plotW, y));
 
-            var text = new FormattedText(
-                $"{yVal:0}x",
-                CultureInfo.InvariantCulture,
-                FlowDirection.LeftToRight,
-                AxisTypeface,
-                10.0,
-                GraphAxisText,
-                dpiScale);
-
+            FormattedText text = _cachedYTickTexts![i];
             dc.DrawText(text, new Point(padLeft - text.Width - 6.0, y - text.Height / 2.0));
         }
 
@@ -170,25 +174,11 @@ public sealed class AccelerationGraphControl : FrameworkElement
         dc.DrawLine(dashedPen, new Point(threshX, padTop), new Point(threshX, padTop + plotH));
 
         // Bottom X-axis labels: 0, 5, 10, 15 clicks/s
-        (double xVal, string label, bool alignRight)[] xTicks =
-        [
-            (0.0, "0", false),
-            (5.0, "5", false),
-            (10.0, "10", false),
-            (15.0, "15 clicks/s", true)
-        ];
-
-        foreach (var (xVal, label, alignRight) in xTicks)
+        for (int i = 0; i < XTicks.Length; i++)
         {
+            var (xVal, _, alignRight) = XTicks[i];
             double x = MapX(xVal);
-            var text = new FormattedText(
-                label,
-                CultureInfo.InvariantCulture,
-                FlowDirection.LeftToRight,
-                AxisTypeface,
-                10.0,
-                GraphAxisText,
-                dpiScale);
+            FormattedText text = _cachedXTickTexts![i];
 
             double textX = alignRight
                 ? Math.Min(padLeft + plotW - text.Width + 4.0, x - text.Width)
@@ -223,6 +213,48 @@ public sealed class AccelerationGraphControl : FrameworkElement
         // Threshold dot on curve at (SpeedThreshold, 1x)
         double dotY = MapY(1.0);
         dc.DrawEllipse(GraphDot, null, new Point(threshX, dotY), 2.8, 2.8);
+    }
+
+    private void EnsureAxisTextCache(Brush axisBrush, double dpiScale)
+    {
+        if (_cachedYTickTexts is not null &&
+            _cachedXTickTexts is not null &&
+            ReferenceEquals(_cachedAxisBrush, axisBrush) &&
+            Math.Abs(_cachedDpiScale - dpiScale) <= 0.001)
+        {
+            return;
+        }
+
+        var yTexts = new FormattedText[YTicks.Length];
+        for (int i = 0; i < YTicks.Length; i++)
+        {
+            yTexts[i] = new FormattedText(
+                YTicks[i].Label,
+                CultureInfo.InvariantCulture,
+                FlowDirection.LeftToRight,
+                AxisTypeface,
+                10.0,
+                axisBrush,
+                dpiScale);
+        }
+
+        var xTexts = new FormattedText[XTicks.Length];
+        for (int i = 0; i < XTicks.Length; i++)
+        {
+            xTexts[i] = new FormattedText(
+                XTicks[i].Label,
+                CultureInfo.InvariantCulture,
+                FlowDirection.LeftToRight,
+                AxisTypeface,
+                10.0,
+                axisBrush,
+                dpiScale);
+        }
+
+        _cachedAxisBrush = axisBrush;
+        _cachedDpiScale = dpiScale;
+        _cachedYTickTexts = yTexts;
+        _cachedXTickTexts = xTexts;
     }
 
     private static Pen GetOrCreatePen(Brush brush, ref Brush? cachedBrush, ref Pen? cachedPen, double thickness, bool dashed, bool rounded)

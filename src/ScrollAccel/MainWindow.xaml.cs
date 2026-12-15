@@ -13,14 +13,16 @@ namespace ScrollAccel;
 public partial class MainWindow : Window
 {
     private const int TryItLineCount = 200;
+    private static readonly string TryItSampleText = BuildTryItSampleText();
 
     private readonly AppSettings _appliedSettings;
     private readonly Action<AppSettings> _applyCallback;
     private bool _isLoading;
     private bool _closingWithApply;
-    private bool _isClosed;
+    private volatile bool _isClosed;
     private string? _pendingInputStatus;
     private int _inputStatusUpdateQueued;
+    private double _cachedTryItLineHeight;
     private double _tryItVirtualOffset;
     private double? _tryItLastSetOffset;
     private int _tryItScrollDirection;
@@ -100,7 +102,22 @@ public partial class MainWindow : Window
         }
     }
 
+    protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
+    {
+        base.OnDpiChanged(oldDpi, newDpi);
+        _cachedTryItLineHeight = 0.0;
+    }
+
     private void PopulateTryItLines()
+    {
+        TryItTextBox.Text = TryItSampleText;
+        _cachedTryItLineHeight = 0.0;
+        _tryItVirtualOffset = 0.0;
+        _tryItLastSetOffset = null;
+        _tryItScrollDirection = 0;
+    }
+
+    private static string BuildTryItSampleText()
     {
         var sb = new StringBuilder(12000);
         for (int i = 1; i <= TryItLineCount; i++)
@@ -108,14 +125,14 @@ public partial class MainWindow : Window
             if (i > 1) sb.AppendLine();
             sb.Append($"Line {i} - the quick brown fox jumps over the lazy dog");
         }
-        TryItTextBox.Text = sb.ToString();
-        _tryItVirtualOffset = 0.0;
-        _tryItLastSetOffset = null;
-        _tryItScrollDirection = 0;
+        return sb.ToString();
     }
 
     private double GetTryItLineHeight()
     {
+        if (_cachedTryItLineHeight > 0.0)
+            return _cachedTryItLineHeight;
+
         int secondLineStart = TryItTextBox.GetCharacterIndexFromLineIndex(1);
         if (secondLineStart > 0)
         {
@@ -123,11 +140,18 @@ public partial class MainWindow : Window
             Rect line1 = TryItTextBox.GetRectFromCharacterIndex(secondLineStart);
             double delta = line1.Top - line0.Top;
             if (delta > 1.0 && double.IsFinite(delta))
+            {
+                _cachedTryItLineHeight = delta;
                 return delta;
+            }
         }
 
         if (TryItTextBox.ExtentHeight > 0.0)
-            return TryItTextBox.ExtentHeight / TryItLineCount;
+        {
+            double fallback = TryItTextBox.ExtentHeight / TryItLineCount;
+            _cachedTryItLineHeight = fallback;
+            return fallback;
+        }
 
         return TryItTextBox.FontSize * TryItTextBox.FontFamily.LineSpacing;
     }
@@ -217,22 +241,28 @@ public partial class MainWindow : Window
             combo.SelectedIndex = 0;
     }
 
-    private AppSettings ReadFromControls()
+    private TestInputMode ReadSelectedTestInputMode()
     {
-        var testMode = TestInputMode.AutoDetect;
         if (TestInputComboBox.SelectedItem is ComboBoxItem testItem &&
             Enum.TryParse<TestInputMode>(testItem.Tag as string, out var parsedTest))
         {
-            testMode = parsedTest;
+            return parsedTest;
         }
+        return TestInputMode.AutoDetect;
+    }
 
-        var themeMode = AppThemeMode.System;
+    private AppThemeMode ReadSelectedThemeMode()
+    {
         if (ThemeComboBox.SelectedItem is ComboBoxItem themeItem &&
             Enum.TryParse<AppThemeMode>(themeItem.Tag as string, out var parsedTheme))
         {
-            themeMode = parsedTheme;
+            return parsedTheme;
         }
+        return AppThemeMode.System;
+    }
 
+    private AppSettings ReadFromControls()
+    {
         var draft = new AppSettings
         {
             LinesPerWheelTick = LinesPerTickSlider.Value,
@@ -242,11 +272,11 @@ public partial class MainWindow : Window
             EnableSmoothMomentum = SmoothMomentumCheckBox.IsChecked == true,
             GlideDurationMs = (int)Math.Round(GlideDurationSlider.Value),
             IgnoreTrackpads = IgnoreTrackpadsCheckBox.IsChecked == true,
-            TestInputMode = testMode,
+            TestInputMode = ReadSelectedTestInputMode(),
             Enabled = EnabledCheckBox.IsChecked == true,
             LaunchAtStartup = LaunchAtStartupCheckBox.IsChecked == true,
             HideIconInTrayOverflow = HideTrayOverflowCheckBox.IsChecked == true,
-            Theme = themeMode
+            Theme = ReadSelectedThemeMode()
         };
         draft.Normalize();
         return draft;
@@ -261,17 +291,52 @@ public partial class MainWindow : Window
         GlideDurationValueText.Text = string.Create(CultureInfo.InvariantCulture, $"{(int)Math.Round(GlideDurationSlider.Value)} ms");
     }
 
+    private void UpdateReadoutLabelForControl(object sender)
+    {
+        if (ReferenceEquals(sender, LinesPerTickSlider))
+            LinesPerTickValueText.Text = string.Create(CultureInfo.InvariantCulture, $"{LinesPerTickSlider.Value:0.0} lines");
+        else if (ReferenceEquals(sender, AccelCurveSlider))
+            AccelCurveValueText.Text = string.Create(CultureInfo.InvariantCulture, $"{AccelCurveSlider.Value:0.00}");
+        else if (ReferenceEquals(sender, MaxAccelSlider))
+            MaxAccelValueText.Text = string.Create(CultureInfo.InvariantCulture, $"{MaxAccelSlider.Value:0.0}x");
+        else if (ReferenceEquals(sender, SpeedThresholdSlider))
+            SpeedThresholdValueText.Text = string.Create(CultureInfo.InvariantCulture, $"{(int)Math.Round(SpeedThresholdSlider.Value)} clicks/s");
+        else if (ReferenceEquals(sender, GlideDurationSlider))
+            GlideDurationValueText.Text = string.Create(CultureInfo.InvariantCulture, $"{(int)Math.Round(GlideDurationSlider.Value)} ms");
+    }
+
+    private bool HasUnappliedChanges()
+    {
+        double lines = Math.Round(Math.Clamp(LinesPerTickSlider.Value, 1.0, 10.0), 1);
+        double curve = Math.Round(Math.Clamp(AccelCurveSlider.Value, 1.00, 5.00), 2);
+        double maxAccel = Math.Round(Math.Clamp(MaxAccelSlider.Value, 1.0, 12.0), 1);
+        int threshold = Math.Clamp((int)Math.Round(SpeedThresholdSlider.Value), 0, 12);
+        int glideMs = Math.Clamp((int)Math.Round(GlideDurationSlider.Value), 0, 300);
+
+        return Math.Abs(lines - _appliedSettings.LinesPerWheelTick) >= 0.001
+            || Math.Abs(curve - _appliedSettings.AccelerationCurve) >= 0.001
+            || Math.Abs(maxAccel - _appliedSettings.MaxAcceleration) >= 0.001
+            || threshold != _appliedSettings.SpeedThreshold
+            || (SmoothMomentumCheckBox.IsChecked == true) != _appliedSettings.EnableSmoothMomentum
+            || glideMs != _appliedSettings.GlideDurationMs
+            || (IgnoreTrackpadsCheckBox.IsChecked == true) != _appliedSettings.IgnoreTrackpads
+            || ReadSelectedTestInputMode() != _appliedSettings.TestInputMode
+            || (EnabledCheckBox.IsChecked == true) != _appliedSettings.Enabled
+            || (LaunchAtStartupCheckBox.IsChecked == true) != _appliedSettings.LaunchAtStartup
+            || (HideTrayOverflowCheckBox.IsChecked == true) != _appliedSettings.HideIconInTrayOverflow
+            || ReadSelectedThemeMode() != _appliedSettings.Theme;
+    }
+
     private void UpdateDirtyState()
     {
-        AppSettings draft = ReadFromControls();
-        bool isDirty = !draft.Equals(_appliedSettings);
+        bool isDirty = HasUnappliedChanges();
         UnappliedChangesText.Visibility = isDirty ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void OnControlValueChanged(object sender, RoutedEventArgs e)
     {
         if (_isLoading || !IsLoaded) return;
-        UpdateReadoutLabels();
+        UpdateReadoutLabelForControl(sender);
         UpdateDirtyState();
     }
 

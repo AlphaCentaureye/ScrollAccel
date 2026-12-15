@@ -16,6 +16,7 @@ internal static unsafe partial class NativeMethods
     public const int WM_QUIT = 0x0012;
     public const int WM_APP = 0x8000;
     public const int WM_TRAYICON = WM_APP + 1;
+    public const int WM_APP_SYNC_STATE = WM_APP + 2;
 
     public const uint PM_NOREMOVE = 0x0000;
 
@@ -34,8 +35,10 @@ internal static unsafe partial class NativeMethods
     public const uint RIM_TYPEHID = 2;
 
     public const uint RID_INPUT = 0x10000003;
+    public const uint RID_HEADER = 0x10000005;
     public const uint RIDI_DEVICENAME = 0x20000007;
     public const uint RIDI_DEVICEINFO = 0x2000000b;
+    public const uint RIDEV_REMOVE = 0x00000001;
     public const uint RIDEV_INPUTSINK = 0x00000100;
     public const uint RIDEV_DEVNOTIFY = 0x00002000;
 
@@ -260,7 +263,7 @@ internal static unsafe partial class NativeMethods
 
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    public static extern bool RegisterRawInputDevices(RAWINPUTDEVICE[] pRawInputDevices, uint uiNumDevices, uint cbSize);
+    public static extern bool RegisterRawInputDevices(RAWINPUTDEVICE* pRawInputDevices, uint uiNumDevices, uint cbSize);
 
     [DllImport("user32.dll", SetLastError = true)]
     public static extern uint GetRawInputData(IntPtr hRawInput, uint uiCommand, void* pData, ref uint pcbSize, uint cbSizeHeader);

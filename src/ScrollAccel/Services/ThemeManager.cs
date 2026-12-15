@@ -37,6 +37,26 @@ public static class ThemeManager
         var app = Application.Current;
         if (app is null) return;
 
+        var merged = app.Resources.MergedDictionaries;
+        if (_currentAppliedIsDark is null)
+        {
+            for (int i = 0; i < merged.Count; i++)
+            {
+                string? src = merged[i].Source?.OriginalString;
+                if (src is null) continue;
+                if (src.Contains("DarkTheme.xaml", StringComparison.OrdinalIgnoreCase))
+                {
+                    _currentAppliedIsDark = true;
+                    break;
+                }
+                if (src.Contains("LightTheme.xaml", StringComparison.OrdinalIgnoreCase))
+                {
+                    _currentAppliedIsDark = false;
+                    break;
+                }
+            }
+        }
+
         bool isDark = ResolveIsDark(mode);
         if (_currentAppliedIsDark == isDark)
             return;
@@ -50,7 +70,6 @@ public static class ThemeManager
             Source = new Uri(themeUri, UriKind.Relative)
         };
 
-        var merged = app.Resources.MergedDictionaries;
         for (int i = merged.Count - 1; i >= 0; i--)
         {
             string? src = merged[i].Source?.OriginalString;

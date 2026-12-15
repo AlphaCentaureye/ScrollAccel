@@ -24,6 +24,9 @@ public partial class App : Application
     private MouseHookService? _mouseHook;
     private TrayIconService? _trayService;
     private MainWindow? _settingsWindow;
+    private bool _hasAppliedRegistrySettings;
+    private bool _lastAppliedStartup;
+    private bool _lastAppliedHideOverflow;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -66,7 +69,7 @@ public partial class App : Application
 
         ThemeManager.ApplyWpfTheme(_currentSettings.Theme);
 
-        _deviceClassifier = new DeviceClassifier();
+        _deviceClassifier = new DeviceClassifier(startRawInputListener: true, startActive: _currentSettings.Enabled);
         _mouseHook = new MouseHookService(_currentSettings, _deviceClassifier);
 
         _trayService = new TrayIconService(_currentSettings);
@@ -74,10 +77,19 @@ public partial class App : Application
         _trayService.ToggleSettingRequested += OnQuickToggleSetting;
         _trayService.ExitRequested += () => Shutdown(0);
 
-        // Apply tray overflow preference once NotifyIcon registration is created by Shell
+        // Apply startup/tray overflow preferences once NotifyIcon registration is created by Shell
         Dispatcher.BeginInvoke(
             DispatcherPriority.Background,
-            () => StartupService.ApplyTrayOverflowPreference(_currentSettings.HideIconInTrayOverflow));
+            () =>
+            {
+                if (_exiting) return;
+                if (_currentSettings.LaunchAtStartup)
+                    StartupService.SetLaunchAtStartup(true);
+                StartupService.ApplyTrayOverflowPreference(_currentSettings.HideIconInTrayOverflow);
+                _lastAppliedStartup = _currentSettings.LaunchAtStartup;
+                _lastAppliedHideOverflow = _currentSettings.HideIconInTrayOverflow;
+                _hasAppliedRegistrySettings = true;
+            });
 
         SystemEvents.UserPreferenceChanged += OnSystemPreferenceChanged;
 
@@ -89,6 +101,9 @@ public partial class App : Application
 
     private void ShowSettingsWindow()
     {
+        if (_exiting || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+            return;
+
         if (_settingsWindow is not null)
         {
             if (!_settingsWindow.IsVisible)
@@ -134,8 +149,20 @@ public partial class App : Application
         {
             // Best-effort save shouldn't crash the tray application
         }
-        StartupService.SetLaunchAtStartup(_currentSettings.LaunchAtStartup);
-        StartupService.ApplyTrayOverflowPreference(_currentSettings.HideIconInTrayOverflow);
+
+        if (!_hasAppliedRegistrySettings || _lastAppliedStartup != _currentSettings.LaunchAtStartup)
+        {
+            StartupService.SetLaunchAtStartup(_currentSettings.LaunchAtStartup);
+            _lastAppliedStartup = _currentSettings.LaunchAtStartup;
+        }
+
+        if (!_hasAppliedRegistrySettings || _lastAppliedHideOverflow != _currentSettings.HideIconInTrayOverflow)
+        {
+            StartupService.ApplyTrayOverflowPreference(_currentSettings.HideIconInTrayOverflow);
+            _lastAppliedHideOverflow = _currentSettings.HideIconInTrayOverflow;
+        }
+        _hasAppliedRegistrySettings = true;
+
         ThemeManager.ApplyWpfTheme(_currentSettings.Theme);
 
         _mouseHook?.UpdateSettings(_currentSettings);
@@ -149,10 +176,11 @@ public partial class App : Application
 
     private void OnSystemPreferenceChanged(object sender, UserPreferenceChangedEventArgs e)
     {
-        if (e.Category is UserPreferenceCategory.General or UserPreferenceCategory.Color or UserPreferenceCategory.VisualStyle)
+        if (e.Category is UserPreferenceCategory.General or UserPreferenceCategory.Mouse or UserPreferenceCategory.Color or UserPreferenceCategory.VisualStyle)
         {
             Dispatcher.BeginInvoke(() =>
             {
+                if (_exiting) return;
                 _mouseHook?.RefreshSystemWheelScrollLines();
                 if (_currentSettings.Theme == AppThemeMode.System)
                 {

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using ScrollAccel.Services;
 using Xunit;
 
@@ -32,5 +33,16 @@ public sealed class DeviceClassifierTests
 
         Assert.Equal(InputDeviceKind.ExternalMouse, classifier.LastMouseKind);
         Assert.False(classifier.IsLikelyTrackpadWheelEvent(120));
+    }
+
+    [Fact]
+    public void IsLikelyTrackpadWheelEvent_ExplicitTimestamp_DetectsRecentTrackpad()
+    {
+        using var classifier = new DeviceClassifier(startRawInputListener: false, startActive: false);
+        classifier.SetActive(true);
+        classifier.RecordMouseHeader(new IntPtr(5678), InputDeviceKind.BuiltInTrackpad);
+
+        Assert.True(classifier.IsLikelyTrackpadWheelEvent(120, Stopwatch.GetTimestamp()));
+        classifier.SetActive(false);
     }
 }

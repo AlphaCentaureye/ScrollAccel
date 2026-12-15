@@ -11,6 +11,7 @@ internal static unsafe class AppIconHelper
     private const string AppIconPackUri = "pack://application:,,,/Assets/app.ico";
 
     private static readonly object CacheLock = new();
+    private static byte[]? _cachedAppIconBytes;
     private static BitmapSource? _enabledTitleBarIcon;
     private static BitmapSource? _disabledTitleBarIcon;
 
@@ -252,6 +253,12 @@ internal static unsafe class AppIconHelper
 
     private static byte[]? LoadAppIconBytes()
     {
+        lock (CacheLock)
+        {
+            if (_cachedAppIconBytes is not null)
+                return _cachedAppIconBytes;
+        }
+
         try
         {
             var streamInfo = WpfApplication.GetResourceStream(new Uri(AppIconPackUri));
@@ -261,7 +268,13 @@ internal static unsafe class AppIconHelper
             using var ms = new MemoryStream();
             using (streamInfo.Stream)
                 streamInfo.Stream.CopyTo(ms);
-            return ms.ToArray();
+            byte[] bytes = ms.ToArray();
+
+            lock (CacheLock)
+            {
+                _cachedAppIconBytes ??= bytes;
+                return _cachedAppIconBytes;
+            }
         }
         catch
         {

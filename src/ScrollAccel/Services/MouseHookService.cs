@@ -9,6 +9,15 @@ public sealed unsafe class MouseHookService : IDisposable
 {
     private const int ErrorAccessDenied = 5;
     private const long TargetAccessCacheMs = 500;
+    private const long PidAccessCacheMs = 2000;
+    private const int PidCacheCapacity = 8;
+
+    private struct PidAccessCacheEntry
+    {
+        public uint Pid;
+        public long Ticks;
+        public bool Accessible;
+    }
 
     private readonly DeviceClassifier _deviceClassifier;
     private readonly AccelerationEngine _accelerationEngine = new();
@@ -16,6 +25,7 @@ public sealed unsafe class MouseHookService : IDisposable
     private readonly NativeMethods.LowLevelMouseProc _hookProc;
     private readonly ManualResetEventSlim _hookReadyEvent = new(false);
     private readonly Thread _hookThread;
+    private readonly PidAccessCacheEntry[] _pidAccessCache = new PidAccessCacheEntry[PidCacheCapacity];
     private readonly long _frequency = Stopwatch.Frequency;
     private readonly uint _currentPid = (uint)Environment.ProcessId;
     private readonly uint _currentIntegrityRid;
@@ -23,8 +33,10 @@ public sealed unsafe class MouseHookService : IDisposable
     private IntPtr _hookHandle;
     private uint _hookThreadId;
     private AppSettings _settings;
+    private int _desiredEnabled;
     private int _systemWheelScrollLines = 3;
     private int _engineResetPending;
+    private int _pidCacheNextIndex;
     private IntPtr _cachedTargetHwnd;
     private long _cachedTargetTicks;
     private bool _cachedTargetAccessible = true;
@@ -39,7 +51,9 @@ public sealed unsafe class MouseHookService : IDisposable
     public MouseHookService(AppSettings initialSettings, DeviceClassifier deviceClassifier)
     {
         _settings = initialSettings.Clone();
+        _desiredEnabled = _settings.Enabled ? 1 : 0;
         _deviceClassifier = deviceClassifier;
+        _deviceClassifier.SetActive(_settings.Enabled);
         _hookProc = HookCallback;
         _currentIntegrityRid = TryGetProcessIntegrityRid(NativeMethods.GetCurrentProcess(), out uint selfRid, out _)
             ? selfRid
@@ -59,11 +73,26 @@ public sealed unsafe class MouseHookService : IDisposable
 
     public void UpdateSettings(AppSettings newSettings)
     {
+        bool wasEnabled = Volatile.Read(ref _desiredEnabled) != 0;
         Volatile.Write(ref _settings, newSettings.Clone());
+        Volatile.Write(ref _desiredEnabled, newSettings.Enabled ? 1 : 0);
+        _deviceClassifier.SetActive(newSettings.Enabled);
+
         if (!newSettings.Enabled)
         {
             Volatile.Write(ref _engineResetPending, 1);
             _smoothWorker.CancelPending();
+        }
+        else if (!wasEnabled)
+        {
+            Volatile.Write(ref _engineResetPending, 1);
+        }
+
+        if (wasEnabled != newSettings.Enabled)
+        {
+            uint threadId = Volatile.Read(ref _hookThreadId);
+            if (threadId != 0)
+                NativeMethods.PostThreadMessageW(threadId, NativeMethods.WM_APP_SYNC_STATE, IntPtr.Zero, IntPtr.Zero);
         }
     }
 
@@ -83,7 +112,8 @@ public sealed unsafe class MouseHookService : IDisposable
 
             // Ensure a Win32 message queue exists on this thread before installing WH_MOUSE_LL
             NativeMethods.PeekMessageW(out _, IntPtr.Zero, 0, 0, NativeMethods.PM_NOREMOVE);
-            InstallHook();
+            if (Volatile.Read(ref _desiredEnabled) != 0)
+                InstallHook();
         }
         finally
         {
@@ -92,13 +122,16 @@ public sealed unsafe class MouseHookService : IDisposable
 
         try
         {
-            if (Volatile.Read(ref _hookHandle) != IntPtr.Zero)
+            while (!IsDisposed && NativeMethods.GetMessageW(out var msg, IntPtr.Zero, 0, 0) > 0)
             {
-                while (!IsDisposed && NativeMethods.GetMessageW(out var msg, IntPtr.Zero, 0, 0) > 0)
+                if (msg.Hwnd == IntPtr.Zero && msg.Message == NativeMethods.WM_APP_SYNC_STATE)
                 {
-                    NativeMethods.TranslateMessage(ref msg);
-                    NativeMethods.DispatchMessageW(ref msg);
+                    SyncHookState();
+                    continue;
                 }
+
+                NativeMethods.TranslateMessage(ref msg);
+                NativeMethods.DispatchMessageW(ref msg);
             }
         }
         finally
@@ -107,6 +140,23 @@ public sealed unsafe class MouseHookService : IDisposable
             if (handle != IntPtr.Zero)
                 NativeMethods.UnhookWindowsHookEx(handle);
             GC.KeepAlive(_hookProc);
+        }
+    }
+
+    private void SyncHookState()
+    {
+        bool wantHook = !IsDisposed && Volatile.Read(ref _desiredEnabled) != 0;
+        IntPtr current = Volatile.Read(ref _hookHandle);
+
+        if (wantHook && current == IntPtr.Zero)
+        {
+            InstallHook();
+        }
+        else if (!wantHook && current != IntPtr.Zero)
+        {
+            IntPtr handle = Interlocked.Exchange(ref _hookHandle, IntPtr.Zero);
+            if (handle != IntPtr.Zero)
+                NativeMethods.UnhookWindowsHookEx(handle);
         }
     }
 
@@ -158,7 +208,7 @@ public sealed unsafe class MouseHookService : IDisposable
             {
                 TestInputMode.ForceTrackpad => true,
                 TestInputMode.ForceExternalMouse => false,
-                _ => _deviceClassifier.IsLikelyTrackpadWheelEvent(wheelDelta)
+                _ => _deviceClassifier.IsLikelyTrackpadWheelEvent(wheelDelta, now)
             };
 
             int sysLines = Volatile.Read(ref _systemWheelScrollLines);
@@ -214,19 +264,65 @@ public sealed unsafe class MouseHookService : IDisposable
             return _cachedTargetAccessible;
         }
 
-        bool accessible = IsWindowAccessibleToCurrentProcess(hwnd);
+        NativeMethods.GetWindowThreadProcessId(hwnd, out uint targetPid);
+        bool accessible;
+        if (targetPid == 0 || targetPid == _currentPid)
+        {
+            accessible = true;
+        }
+        else if (!TryGetCachedPidAccess(targetPid, now, out accessible))
+        {
+            accessible = IsProcessAccessibleToCurrentProcess(targetPid);
+            StorePidAccessCache(targetPid, now, accessible);
+        }
+
         _cachedTargetHwnd = hwnd;
         _cachedTargetTicks = now;
         _cachedTargetAccessible = accessible;
         return accessible;
     }
 
-    private bool IsWindowAccessibleToCurrentProcess(IntPtr hwnd)
+    private bool TryGetCachedPidAccess(uint targetPid, long now, out bool accessible)
     {
-        NativeMethods.GetWindowThreadProcessId(hwnd, out uint targetPid);
-        if (targetPid == 0 || targetPid == _currentPid)
-            return true;
+        for (int i = 0; i < _pidAccessCache.Length; i++)
+        {
+            ref readonly var entry = ref _pidAccessCache[i];
+            if (entry.Pid == targetPid &&
+                (now - entry.Ticks) * 1000.0 / _frequency < PidAccessCacheMs)
+            {
+                accessible = entry.Accessible;
+                return true;
+            }
+        }
 
+        accessible = true;
+        return false;
+    }
+
+    private void StorePidAccessCache(uint targetPid, long now, bool accessible)
+    {
+        for (int i = 0; i < _pidAccessCache.Length; i++)
+        {
+            if (_pidAccessCache[i].Pid == targetPid)
+            {
+                _pidAccessCache[i].Ticks = now;
+                _pidAccessCache[i].Accessible = accessible;
+                return;
+            }
+        }
+
+        int slot = _pidCacheNextIndex;
+        _pidCacheNextIndex = (slot + 1) % _pidAccessCache.Length;
+        _pidAccessCache[slot] = new PidAccessCacheEntry
+        {
+            Pid = targetPid,
+            Ticks = now,
+            Accessible = accessible
+        };
+    }
+
+    private bool IsProcessAccessibleToCurrentProcess(uint targetPid)
+    {
         IntPtr hProc = NativeMethods.OpenProcess(NativeMethods.PROCESS_QUERY_LIMITED_INFORMATION, false, targetPid);
         if (hProc == IntPtr.Zero)
             return Marshal.GetLastWin32Error() != ErrorAccessDenied;

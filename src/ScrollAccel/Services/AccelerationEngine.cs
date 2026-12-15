@@ -27,6 +27,14 @@ public sealed class AccelerationEngine
         double accelerationCurve,
         double maxAcceleration)
     {
+        if (!double.IsFinite(speedClicksPerSec) ||
+            !double.IsFinite(speedThreshold) ||
+            !double.IsFinite(accelerationCurve) ||
+            !double.IsFinite(maxAcceleration))
+        {
+            return 1.0;
+        }
+
         if (maxAcceleration <= 1.0 || speedClicksPerSec <= speedThreshold || speedThreshold >= ReferenceMaxSpeedClicksPerSec)
             return 1.0;
 
@@ -49,7 +57,7 @@ public sealed class AccelerationEngine
         int direction = rawDelta > 0 ? 1 : -1;
         double notches = Math.Abs(rawDelta) / (double)StandardWheelDelta;
 
-        if (_lastTimestampTicks == 0 || direction != _lastDirection)
+        if (_lastTimestampTicks == 0 || direction != _lastDirection || stopwatchFrequency <= 0)
         {
             _smoothedSpeed = 0.0;
         }

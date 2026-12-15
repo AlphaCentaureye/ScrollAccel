@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 
@@ -29,7 +28,7 @@ public sealed unsafe class DeviceClassifier : IDisposable
     private static readonly string[] AcpiPrefixes = ["ACPI\\", "ACPI#"];
     private static readonly string[] ExternalMousePrefixes = ["HID\\VID_", "HID#VID_", "BTHENUM", "BTHLEDEVICE", "USB\\VID_", "USB#VID_"];
 
-    private readonly ConcurrentDictionary<IntPtr, InputDeviceKind> _deviceCache = new();
+    private readonly Dictionary<IntPtr, InputDeviceKind> _deviceCache = new();
     private readonly long _frequency = Stopwatch.Frequency;
     private readonly ManualResetEventSlim _readyEvent = new(false);
     private readonly NativeMethods.WndProcDelegate? _wndProcDelegate;
@@ -40,17 +39,20 @@ public sealed unsafe class DeviceClassifier : IDisposable
     private long _lastMouseEventTicks;
     private int _lastMouseKind = (int)InputDeviceKind.Unknown;
     private int _hasTouchpadDevice;
+    private int _desiredActive = 1;
     private int _disposedFlag;
 
     private bool IsDisposed => Volatile.Read(ref _disposedFlag) != 0;
 
     public DeviceClassifier()
-        : this(startRawInputListener: true)
+        : this(startRawInputListener: true, startActive: true)
     {
     }
 
-    internal DeviceClassifier(bool startRawInputListener)
+    internal DeviceClassifier(bool startRawInputListener, bool startActive = true)
     {
+        _desiredActive = startActive ? 1 : 0;
+
         if (!startRawInputListener)
         {
             _readyEvent.Set();
@@ -70,14 +72,30 @@ public sealed unsafe class DeviceClassifier : IDisposable
 
     public InputDeviceKind LastMouseKind => (InputDeviceKind)Volatile.Read(ref _lastMouseKind);
 
-    public bool IsLikelyTrackpadWheelEvent(int rawWheelDelta)
+    public void SetActive(bool active)
     {
-        long now = Stopwatch.GetTimestamp();
+        if (IsDisposed)
+            return;
+
+        int target = active ? 1 : 0;
+        if (Interlocked.Exchange(ref _desiredActive, target) == target)
+            return;
+
+        uint threadId = Volatile.Read(ref _rawInputThreadId);
+        if (threadId != 0)
+            NativeMethods.PostThreadMessageW(threadId, NativeMethods.WM_APP_SYNC_STATE, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    public bool IsLikelyTrackpadWheelEvent(int rawWheelDelta) =>
+        IsLikelyTrackpadWheelEvent(rawWheelDelta, Stopwatch.GetTimestamp());
+
+    public bool IsLikelyTrackpadWheelEvent(int rawWheelDelta, long timestampTicks)
+    {
         long tpTicks = Volatile.Read(ref _lastTouchpadHidTicks);
 
         if (tpTicks != 0)
         {
-            double tpElapsedMs = (now - tpTicks) * 1000.0 / _frequency;
+            double tpElapsedMs = (timestampTicks - tpTicks) * 1000.0 / _frequency;
             if (tpElapsedMs <= TouchpadRecentWindowMs)
                 return true;
 
@@ -95,7 +113,7 @@ public sealed unsafe class DeviceClassifier : IDisposable
             long mouseTicks = Volatile.Read(ref _lastMouseEventTicks);
             if (mouseTicks != 0)
             {
-                double mouseElapsedMs = (now - mouseTicks) * 1000.0 / _frequency;
+                double mouseElapsedMs = (timestampTicks - mouseTicks) * 1000.0 / _frequency;
                 if (mouseElapsedMs <= LegacyTrackpadActiveWindowMs)
                     return true;
             }
@@ -151,27 +169,67 @@ public sealed unsafe class DeviceClassifier : IDisposable
         return false;
     }
 
-    private static void RegisterDevices(IntPtr hwnd)
+    private static bool RegisterDevices(IntPtr hwnd)
     {
-        var devices = new NativeMethods.RAWINPUTDEVICE[]
+        NativeMethods.RAWINPUTDEVICE* devices = stackalloc NativeMethods.RAWINPUTDEVICE[2];
+        devices[0] = new NativeMethods.RAWINPUTDEVICE
         {
-            new()
-            {
-                UsUsagePage = NativeMethods.HID_USAGE_PAGE_GENERIC,
-                UsUsage = NativeMethods.HID_USAGE_GENERIC_MOUSE,
-                DwFlags = NativeMethods.RIDEV_INPUTSINK | NativeMethods.RIDEV_DEVNOTIFY,
-                HwndTarget = hwnd
-            },
-            new()
-            {
-                UsUsagePage = NativeMethods.HID_USAGE_PAGE_DIGITIZER,
-                UsUsage = NativeMethods.HID_USAGE_DIGITIZER_TOUCH_PAD,
-                DwFlags = NativeMethods.RIDEV_INPUTSINK | NativeMethods.RIDEV_DEVNOTIFY,
-                HwndTarget = hwnd
-            }
+            UsUsagePage = NativeMethods.HID_USAGE_PAGE_GENERIC,
+            UsUsage = NativeMethods.HID_USAGE_GENERIC_MOUSE,
+            DwFlags = NativeMethods.RIDEV_INPUTSINK | NativeMethods.RIDEV_DEVNOTIFY,
+            HwndTarget = hwnd
+        };
+        devices[1] = new NativeMethods.RAWINPUTDEVICE
+        {
+            UsUsagePage = NativeMethods.HID_USAGE_PAGE_DIGITIZER,
+            UsUsage = NativeMethods.HID_USAGE_DIGITIZER_TOUCH_PAD,
+            DwFlags = NativeMethods.RIDEV_INPUTSINK | NativeMethods.RIDEV_DEVNOTIFY,
+            HwndTarget = hwnd
         };
 
-        NativeMethods.RegisterRawInputDevices(devices, (uint)devices.Length, (uint)sizeof(NativeMethods.RAWINPUTDEVICE));
+        return NativeMethods.RegisterRawInputDevices(devices, 2, (uint)sizeof(NativeMethods.RAWINPUTDEVICE));
+    }
+
+    private static void UnregisterDevices()
+    {
+        NativeMethods.RAWINPUTDEVICE* devices = stackalloc NativeMethods.RAWINPUTDEVICE[2];
+        devices[0] = new NativeMethods.RAWINPUTDEVICE
+        {
+            UsUsagePage = NativeMethods.HID_USAGE_PAGE_GENERIC,
+            UsUsage = NativeMethods.HID_USAGE_GENERIC_MOUSE,
+            DwFlags = NativeMethods.RIDEV_REMOVE,
+            HwndTarget = IntPtr.Zero
+        };
+        devices[1] = new NativeMethods.RAWINPUTDEVICE
+        {
+            UsUsagePage = NativeMethods.HID_USAGE_PAGE_DIGITIZER,
+            UsUsage = NativeMethods.HID_USAGE_DIGITIZER_TOUCH_PAD,
+            DwFlags = NativeMethods.RIDEV_REMOVE,
+            HwndTarget = IntPtr.Zero
+        };
+
+        NativeMethods.RegisterRawInputDevices(devices, 2, (uint)sizeof(NativeMethods.RAWINPUTDEVICE));
+    }
+
+    private void SyncRawInputRegistration(IntPtr hwnd, ref bool isRegistered)
+    {
+        bool wantActive = !IsDisposed && Volatile.Read(ref _desiredActive) != 0;
+        if (wantActive == isRegistered)
+            return;
+
+        if (wantActive)
+        {
+            if (RegisterDevices(hwnd))
+                isRegistered = true;
+        }
+        else
+        {
+            UnregisterDevices();
+            isRegistered = false;
+            Volatile.Write(ref _lastTouchpadHidTicks, 0);
+            Volatile.Write(ref _lastMouseEventTicks, 0);
+            Volatile.Write(ref _lastMouseKind, (int)InputDeviceKind.Unknown);
+        }
     }
 
     private void RawInputLoop()
@@ -180,6 +238,7 @@ public sealed unsafe class DeviceClassifier : IDisposable
         IntPtr hInstance = NativeMethods.GetModuleHandleW(null);
         IntPtr hwnd = IntPtr.Zero;
         ushort classAtom = 0;
+        bool isRegistered = false;
 
         try
         {
@@ -211,9 +270,9 @@ public sealed unsafe class DeviceClassifier : IDisposable
                     hInstance,
                     IntPtr.Zero);
 
-                if (hwnd != IntPtr.Zero)
+                if (hwnd != IntPtr.Zero && Volatile.Read(ref _desiredActive) != 0)
                 {
-                    RegisterDevices(hwnd);
+                    isRegistered = RegisterDevices(hwnd);
                 }
             }
         }
@@ -228,6 +287,12 @@ public sealed unsafe class DeviceClassifier : IDisposable
             {
                 while (!IsDisposed && NativeMethods.GetMessageW(out var msg, IntPtr.Zero, 0, 0) > 0)
                 {
+                    if (msg.Hwnd == IntPtr.Zero && msg.Message == NativeMethods.WM_APP_SYNC_STATE)
+                    {
+                        SyncRawInputRegistration(hwnd, ref isRegistered);
+                        continue;
+                    }
+
                     NativeMethods.TranslateMessage(ref msg);
                     NativeMethods.DispatchMessageW(ref msg);
                 }
@@ -235,6 +300,8 @@ public sealed unsafe class DeviceClassifier : IDisposable
         }
         finally
         {
+            if (isRegistered)
+                UnregisterDevices();
             if (hwnd != IntPtr.Zero)
                 NativeMethods.DestroyWindow(hwnd);
             if (classAtom != 0)
@@ -257,6 +324,7 @@ public sealed unsafe class DeviceClassifier : IDisposable
             else if (msg == NativeMethods.WM_INPUT_DEVICE_CHANGE)
             {
                 _deviceCache.Clear();
+                Volatile.Write(ref _hasTouchpadDevice, 0);
             }
         }
         catch
@@ -272,42 +340,12 @@ public sealed unsafe class DeviceClassifier : IDisposable
         if (IsDisposed || hRawInput == IntPtr.Zero)
             return;
 
-        uint size = 0;
+        NativeMethods.RAWINPUTHEADER header;
         uint headerSize = (uint)sizeof(NativeMethods.RAWINPUTHEADER);
-        if (NativeMethods.GetRawInputData(hRawInput, NativeMethods.RID_INPUT, null, ref size, headerSize) != 0 ||
-            size < headerSize ||
-            size > 65536)
-        {
-            return;
-        }
-
-        if (size <= 256)
-        {
-            byte* stackBuf = stackalloc byte[256];
-            HandleRawInputBuffer(hRawInput, stackBuf, size, headerSize);
-        }
-        else
-        {
-            byte* heapBuf = (byte*)NativeMemory.Alloc(size);
-            try
-            {
-                HandleRawInputBuffer(hRawInput, heapBuf, size, headerSize);
-            }
-            finally
-            {
-                NativeMemory.Free(heapBuf);
-            }
-        }
-    }
-
-    private void HandleRawInputBuffer(IntPtr hRawInput, byte* buffer, uint size, uint headerSize)
-    {
-        uint actual = size;
-        uint bytesRead = NativeMethods.GetRawInputData(hRawInput, NativeMethods.RID_INPUT, buffer, ref actual, headerSize);
-        if (bytesRead == unchecked((uint)-1) || actual < headerSize)
+        uint size = headerSize;
+        if (NativeMethods.GetRawInputData(hRawInput, NativeMethods.RID_HEADER, &header, ref size, headerSize) != headerSize)
             return;
 
-        var header = *(NativeMethods.RAWINPUTHEADER*)buffer;
         if (header.DwType == NativeMethods.RIM_TYPEHID)
         {
             var kind = GetOrClassifyDevice(header.HDevice, isHidQuery: true);

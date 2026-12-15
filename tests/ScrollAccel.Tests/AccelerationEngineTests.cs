@@ -80,4 +80,27 @@ public sealed class AccelerationEngineTests
         var afterIdle = engine.ProcessWheelTick(120, t0 + (long)(0.60 * freq), freq, settings, 3);
         Assert.Equal(1.0, afterIdle.Multiplier, 3);
     }
+
+    [Fact]
+    public void ComputeMultiplier_NonFiniteInputs_ReturnsOne()
+    {
+        Assert.Equal(1.0, AccelerationEngine.ComputeMultiplier(double.NaN, 3, 2.1, 6.0));
+        Assert.Equal(1.0, AccelerationEngine.ComputeMultiplier(10.0, double.NaN, 2.1, 6.0));
+        Assert.Equal(1.0, AccelerationEngine.ComputeMultiplier(10.0, 3, double.NaN, 6.0));
+        Assert.Equal(1.0, AccelerationEngine.ComputeMultiplier(10.0, 3, 2.1, double.PositiveInfinity));
+    }
+
+    [Fact]
+    public void ProcessWheelTick_NonPositiveFrequency_DoesNotProduceNaN()
+    {
+        var engine = new AccelerationEngine();
+        var settings = AppSettings.CreateDefaults();
+
+        var r1 = engine.ProcessWheelTick(120, 1000, 0, settings, 3);
+        var r2 = engine.ProcessWheelTick(120, 2000, 0, settings, 3);
+
+        Assert.Equal(1.0, r1.Multiplier, 5);
+        Assert.Equal(1.0, r2.Multiplier, 5);
+        Assert.True(double.IsFinite(r2.TargetDelta));
+    }
 }

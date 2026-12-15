@@ -58,9 +58,9 @@ public partial class TrayContextMenuWindow : Window
     private readonly bool _isDark;
     private readonly MenuPalette _palette;
     private readonly List<MenuRowVisual> _interactiveRows = [];
-    private readonly TrayContextMenuWindow? _parentMenu;
     private readonly DispatcherTimer _submenuTimer;
 
+    private TrayContextMenuWindow? _parentMenu;
     private TrayContextMenuWindow? _childSubmenu;
     private MenuRowVisual? _pendingSubmenuRow;
     private int _highlightedIndex = -1;
@@ -461,8 +461,14 @@ public partial class TrayContextMenuWindow : Window
         Deactivated -= OnWindowDeactivated;
         PreviewKeyDown -= OnWindowPreviewKeyDown;
         Closed -= OnWindowClosed;
+
+        if (_parentMenu is not null && ReferenceEquals(_parentMenu._childSubmenu, this))
+            _parentMenu._childSubmenu = null;
+
+        _parentMenu = null;
         _childSubmenu = null;
         _pendingSubmenuRow = null;
+        _interactiveRows.Clear();
     }
 
     private void PositionWithinMonitorWorkArea(

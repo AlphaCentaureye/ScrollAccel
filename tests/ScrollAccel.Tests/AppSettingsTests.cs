@@ -52,9 +52,34 @@ public sealed class AppSettingsTests
             };
 
             SettingsStore.Save(original, filePath);
+            string json = File.ReadAllText(filePath);
+            Assert.Contains("\"Theme\": \"Light\"", json, StringComparison.Ordinal);
+            Assert.Contains("\"TestInputMode\": \"ForceExternalMouse\"", json, StringComparison.Ordinal);
+
             var loaded = SettingsStore.Load(filePath);
 
             Assert.Equal(original, loaded);
+            Assert.Equal(original.GetHashCode(), loaded.GetHashCode());
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void SettingsStore_EmptyFile_ReturnsDefaults()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "ScrollAccelTests_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        string emptyPath = Path.Combine(tempDir, "empty.json");
+
+        try
+        {
+            File.WriteAllText(emptyPath, string.Empty);
+            var loaded = SettingsStore.Load(emptyPath);
+            Assert.Equal(AppSettings.CreateDefaults(), loaded);
         }
         finally
         {

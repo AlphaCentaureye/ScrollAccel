@@ -54,13 +54,19 @@ public sealed class SmoothScrollWorker : IDisposable
         if (_disposed || !double.IsFinite(targetDelta) || Math.Abs(targetDelta) < 0.001)
             return;
 
+        int direction = targetDelta > 0 ? 1 : -1;
+
         if (!enableSmoothMomentum || glideDurationMs <= 0)
         {
             lock (_lock)
             {
                 if (_disposed) return;
 
+                if (_currentDirection != 0 && _currentDirection != direction)
+                    _directRemainder = 0;
+
                 ClearImpulsesLocked();
+                _currentDirection = direction;
                 _directRemainder += targetDelta;
                 int emit = (int)Math.Truncate(_directRemainder);
                 _directRemainder -= emit;
@@ -73,7 +79,6 @@ public sealed class SmoothScrollWorker : IDisposable
             return;
         }
 
-        int direction = targetDelta > 0 ? 1 : -1;
         long now = Stopwatch.GetTimestamp();
         double safeSpeed = double.IsFinite(speedClicksPerSec) && speedClicksPerSec > 0.0 ? speedClicksPerSec : 0.0;
         double speedNorm = Math.Clamp(safeSpeed / AccelerationEngine.ReferenceMaxSpeedClicksPerSec, 0.0, 1.0);

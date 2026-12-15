@@ -46,7 +46,6 @@
 
                 <Image x:Name="TitleBarIcon"
                        Grid.Column="0"
-                       Source="pack://application:,,,/Assets/app.ico"
                        Width="15"
                        Height="15"
                        Margin="11,0,8,0"
