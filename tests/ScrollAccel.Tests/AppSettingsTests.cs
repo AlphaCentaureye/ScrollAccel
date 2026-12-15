@@ -87,4 +87,121 @@ public sealed class AppSettingsTests
                 Directory.Delete(tempDir, recursive: true);
         }
     }
+
+    [Fact]
+    public void Equals_AndGetHashCode_AreConsistentAcrossRoundingBoundaries()
+    {
+        var a = new AppSettings { LinesPerWheelTick = 1.0499, AccelerationCurve = 2.104, MaxAcceleration = 6.049 };
+        var b = new AppSettings { LinesPerWheelTick = 1.0501, AccelerationCurve = 2.106, MaxAcceleration = 6.051 };
+
+        if (a.Equals(b))
+        {
+            Assert.Equal(a.GetHashCode(), b.GetHashCode());
+        }
+        else
+        {
+            Assert.False(b.Equals(a));
+        }
+
+        var c = new AppSettings { LinesPerWheelTick = 1.01, AccelerationCurve = 2.101, MaxAcceleration = 6.01 };
+        var d = new AppSettings { LinesPerWheelTick = 1.02, AccelerationCurve = 2.102, MaxAcceleration = 6.02 };
+        Assert.True(c.Equals(d));
+        Assert.Equal(c.GetHashCode(), d.GetHashCode());
+    }
+
+    [Fact]
+    public void Equals_AndGetHashCode_AreReflexiveAndConsistentForNonFiniteValues()
+    {
+        var nan1 = new AppSettings { LinesPerWheelTick = double.NaN, AccelerationCurve = double.PositiveInfinity };
+        var nan2 = new AppSettings { LinesPerWheelTick = double.NaN, AccelerationCurve = double.PositiveInfinity };
+        var finite = AppSettings.CreateDefaults();
+
+        Assert.True(nan1.Equals(nan1));
+        Assert.True(nan1.Equals(nan2));
+        Assert.True(nan2.Equals(nan1));
+        Assert.Equal(nan1.GetHashCode(), nan2.GetHashCode());
+        Assert.False(nan1.Equals(finite));
+        Assert.False(finite.Equals(nan1));
+    }
+
+    [Fact]
+    public void SettingsStore_Load_RejectsAdversarialAndMalformedJsonToDefaults()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "ScrollAccelTests_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+
+        try
+        {
+            string[] badPayloads =
+            [
+                "{\"Theme\": 999, \"TestInputMode\": -1}", // undefined numeric enums handled/normalized
+                "{\"Theme\": \"Dark, Light\"}",
+                "{ invalid json",
+                "{\"Enabled\": true} trailing",
+                "{\"LinesPerWheelTick\": \"NaN\"}"
+            ];
+
+            for (int i = 0; i < badPayloads.Length; i++)
+            {
+                string path = Path.Combine(tempDir, $"bad_{i}.json");
+                File.WriteAllText(path, badPayloads[i]);
+                var loaded = SettingsStore.Load(path, out bool existed);
+                Assert.True(existed);
+
+                if (i == 0)
+                {
+                    Assert.Equal(AppThemeMode.System, loaded.Theme);
+                    Assert.Equal(TestInputMode.AutoDetect, loaded.TestInputMode);
+                }
+                else
+                {
+                    Assert.Equal(AppSettings.CreateDefaults(), loaded);
+                }
+            }
+
+            // Invalid UTF-8 bytes
+            string badUtf8Path = Path.Combine(tempDir, "bad_utf8.json");
+            File.WriteAllBytes(badUtf8Path, [0xFF, 0xFE, 0x00, 0x7B]);
+            Assert.Equal(AppSettings.CreateDefaults(), SettingsStore.Load(badUtf8Path));
+
+            // Exact max size boundary: 65536 accepted vs 65537 rejected
+            string jsonBody = "{\"Enabled\":false}";
+            string atLimitPath = Path.Combine(tempDir, "at_limit.json");
+            File.WriteAllText(atLimitPath, jsonBody + new string(' ', 65536 - jsonBody.Length));
+            Assert.False(SettingsStore.Load(atLimitPath).Enabled);
+
+            string overLimitPath = Path.Combine(tempDir, "over_limit.json");
+            File.WriteAllText(overLimitPath, jsonBody + new string(' ', 65537 - jsonBody.Length));
+            Assert.True(SettingsStore.Load(overLimitPath).Enabled);
+
+            // Missing file reports fileExisted == false
+            SettingsStore.Load(Path.Combine(tempDir, "missing.json"), out bool missingExisted);
+            Assert.False(missingExisted);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void SettingsStore_SaveFailure_CleansUpTempFiles()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "ScrollAccelTests_" + Guid.NewGuid().ToString("N"));
+        string directoryTarget = Path.Combine(tempDir, "target_as_dir");
+        Directory.CreateDirectory(directoryTarget);
+
+        try
+        {
+            // Moving temp file onto an existing directory path throws IOException/UnauthorizedAccessException
+            Assert.ThrowsAny<Exception>(() => SettingsStore.Save(AppSettings.CreateDefaults(), directoryTarget));
+            Assert.Empty(Directory.GetFiles(tempDir, "*.tmp"));
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
 }

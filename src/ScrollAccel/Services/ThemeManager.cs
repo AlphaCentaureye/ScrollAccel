@@ -1,13 +1,16 @@
+using System.IO;
+using System.Security;
+using System.Windows;
 using Microsoft.Win32;
 using ScrollAccel.Models;
-using System.Windows;
 
 namespace ScrollAccel.Services;
 
 public static class ThemeManager
 {
     private const string PersonalizeKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
-    private static bool? _currentAppliedIsDark;
+    private const string DarkThemePackUri = "pack://application:,,,/ScrollAccel;component/Themes/DarkTheme.xaml";
+    private const string LightThemePackUri = "pack://application:,,,/ScrollAccel;component/Themes/LightTheme.xaml";
 
     public static bool IsSystemDarkMode()
     {
@@ -17,7 +20,7 @@ public static class ThemeManager
             if (key?.GetValue("AppsUseLightTheme") is int lightValue)
                 return lightValue == 0;
         }
-        catch
+        catch (Exception ex) when (ex is UnauthorizedAccessException or SecurityException or IOException or ObjectDisposedException)
         {
             // Fallback to dark
         }
@@ -37,38 +40,33 @@ public static class ThemeManager
         var app = Application.Current;
         if (app is null) return;
 
+        bool isDark = ResolveIsDark(mode);
         var merged = app.Resources.MergedDictionaries;
-        if (_currentAppliedIsDark is null)
+
+        bool hasDesired = false;
+        bool hasOpposite = false;
+        for (int i = 0; i < merged.Count; i++)
         {
-            for (int i = 0; i < merged.Count; i++)
+            string? src = merged[i].Source?.OriginalString;
+            if (src is null) continue;
+
+            if (src.Contains("DarkTheme.xaml", StringComparison.OrdinalIgnoreCase))
             {
-                string? src = merged[i].Source?.OriginalString;
-                if (src is null) continue;
-                if (src.Contains("DarkTheme.xaml", StringComparison.OrdinalIgnoreCase))
-                {
-                    _currentAppliedIsDark = true;
-                    break;
-                }
-                if (src.Contains("LightTheme.xaml", StringComparison.OrdinalIgnoreCase))
-                {
-                    _currentAppliedIsDark = false;
-                    break;
-                }
+                if (isDark) hasDesired = true;
+                else hasOpposite = true;
+            }
+            else if (src.Contains("LightTheme.xaml", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!isDark) hasDesired = true;
+                else hasOpposite = true;
             }
         }
 
-        bool isDark = ResolveIsDark(mode);
-        if (_currentAppliedIsDark == isDark)
+        if (hasDesired && !hasOpposite)
             return;
 
-        string themeUri = isDark
-            ? "Themes/DarkTheme.xaml"
-            : "Themes/LightTheme.xaml";
-
-        var newDict = new ResourceDictionary
-        {
-            Source = new Uri(themeUri, UriKind.Relative)
-        };
+        string targetUri = isDark ? DarkThemePackUri : LightThemePackUri;
+        var newDict = new ResourceDictionary { Source = new Uri(targetUri, UriKind.Absolute) };
 
         for (int i = merged.Count - 1; i >= 0; i--)
         {
@@ -81,6 +79,5 @@ public static class ThemeManager
         }
 
         merged.Insert(0, newDict);
-        _currentAppliedIsDark = isDark;
     }
 }

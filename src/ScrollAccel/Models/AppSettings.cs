@@ -33,8 +33,8 @@ public sealed class AppSettings : IEquatable<AppSettings>
     public TestInputMode TestInputMode { get; set; } = TestInputMode.AutoDetect;
 
     public bool Enabled { get; set; } = true;
-    public bool LaunchAtStartup { get; set; } = false;
-    public bool HideIconInTrayOverflow { get; set; } = false;
+    public bool LaunchAtStartup { get; set; }
+    public bool HideIconInTrayOverflow { get; set; }
     public AppThemeMode Theme { get; set; } = AppThemeMode.System;
 
     public static AppSettings CreateDefaults() => new();
@@ -48,6 +48,8 @@ public sealed class AppSettings : IEquatable<AppSettings>
 
     public void CopyTo(AppSettings target)
     {
+        ArgumentNullException.ThrowIfNull(target);
+
         target.LinesPerWheelTick = LinesPerWheelTick;
         target.AccelerationCurve = AccelerationCurve;
         target.MaxAcceleration = MaxAcceleration;
@@ -85,9 +87,11 @@ public sealed class AppSettings : IEquatable<AppSettings>
     public bool Equals(AppSettings? other)
     {
         if (other is null) return false;
-        return Math.Abs(LinesPerWheelTick - other.LinesPerWheelTick) < 0.001
-            && Math.Abs(AccelerationCurve - other.AccelerationCurve) < 0.001
-            && Math.Abs(MaxAcceleration - other.MaxAcceleration) < 0.001
+        if (ReferenceEquals(this, other)) return true;
+
+        return RoundedEquals(LinesPerWheelTick, other.LinesPerWheelTick, 1)
+            && RoundedEquals(AccelerationCurve, other.AccelerationCurve, 2)
+            && RoundedEquals(MaxAcceleration, other.MaxAcceleration, 1)
             && SpeedThreshold == other.SpeedThreshold
             && EnableSmoothMomentum == other.EnableSmoothMomentum
             && GlideDurationMs == other.GlideDurationMs
@@ -104,9 +108,9 @@ public sealed class AppSettings : IEquatable<AppSettings>
     public override int GetHashCode()
     {
         var hash = new HashCode();
-        hash.Add(Math.Round(LinesPerWheelTick, 1));
-        hash.Add(Math.Round(AccelerationCurve, 2));
-        hash.Add(Math.Round(MaxAcceleration, 1));
+        AddRoundedHash(ref hash, LinesPerWheelTick, 1);
+        AddRoundedHash(ref hash, AccelerationCurve, 2);
+        AddRoundedHash(ref hash, MaxAcceleration, 1);
         hash.Add(SpeedThreshold);
         hash.Add(EnableSmoothMomentum);
         hash.Add(GlideDurationMs);
@@ -117,6 +121,24 @@ public sealed class AppSettings : IEquatable<AppSettings>
         hash.Add(HideIconInTrayOverflow);
         hash.Add(Theme);
         return hash.ToHashCode();
+    }
+
+    private static bool RoundedEquals(double a, double b, int digits)
+    {
+        if (!double.IsFinite(a) || !double.IsFinite(b))
+            return double.IsNaN(a) ? double.IsNaN(b) : a == b;
+
+        return Math.Abs(Math.Round(a, digits) - Math.Round(b, digits)) < 0.001;
+    }
+
+    private static void AddRoundedHash(ref HashCode hash, double value, int digits)
+    {
+        if (double.IsFinite(value))
+            hash.Add(Math.Round(value, digits));
+        else if (double.IsNaN(value))
+            hash.Add(double.NaN);
+        else
+            hash.Add(value);
     }
 }
 
@@ -141,9 +163,12 @@ public static class SettingsStore
         "ScrollAccel",
         "settings.json");
 
-    public static AppSettings Load(string? path = null)
+    public static AppSettings Load(string? path = null) => Load(path, out _);
+
+    internal static AppSettings Load(string? path, out bool fileExisted)
     {
         path ??= DefaultFilePath;
+        fileExisted = false;
         try
         {
             using var fs = new FileStream(
@@ -154,16 +179,29 @@ public static class SettingsStore
                 bufferSize: 4096,
                 FileOptions.SequentialScan);
 
-            if (fs.Length == 0 || fs.Length > MaxSettingsFileBytes)
+            fileExisted = true;
+            long initialLength = fs.Length;
+            if (initialLength <= 0 || initialLength > MaxSettingsFileBytes)
                 return AppSettings.CreateDefaults();
 
-            byte[] buffer = ArrayPool<byte>.Shared.Rent((int)MaxSettingsFileBytes + 1);
+            int maxBufferSize = (int)MaxSettingsFileBytes + 1;
+            int rentSize = Math.Clamp((int)initialLength + 1, 1024, maxBufferSize);
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(rentSize);
             try
             {
                 int totalRead = 0;
-                while (totalRead <= MaxSettingsFileBytes)
+                while (totalRead < maxBufferSize)
                 {
-                    int read = fs.Read(buffer, totalRead, (int)MaxSettingsFileBytes + 1 - totalRead);
+                    if (totalRead == buffer.Length)
+                    {
+                        byte[] expanded = ArrayPool<byte>.Shared.Rent(maxBufferSize);
+                        Buffer.BlockCopy(buffer, 0, expanded, 0, totalRead);
+                        ArrayPool<byte>.Shared.Return(buffer);
+                        buffer = expanded;
+                    }
+
+                    int toRead = Math.Min(buffer.Length, maxBufferSize) - totalRead;
+                    int read = fs.Read(buffer, totalRead, toRead);
                     if (read == 0)
                         break;
                     totalRead += read;
@@ -184,7 +222,7 @@ public static class SettingsStore
                 ArrayPool<byte>.Shared.Return(buffer);
             }
         }
-        catch
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or NotSupportedException or ArgumentException)
         {
             return AppSettings.CreateDefaults();
         }
@@ -192,6 +230,8 @@ public static class SettingsStore
 
     public static void Save(AppSettings settings, string? path = null)
     {
+        ArgumentNullException.ThrowIfNull(settings);
+
         path ??= DefaultFilePath;
         settings.Normalize();
 
@@ -205,6 +245,7 @@ public static class SettingsStore
             using (var fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 JsonSerializer.Serialize(fs, settings, JsonContext.AppSettings);
+                fs.Flush(flushToDisk: true);
             }
             File.Move(tempPath, path, overwrite: true);
         }
@@ -215,7 +256,7 @@ public static class SettingsStore
                 if (File.Exists(tempPath))
                     File.Delete(tempPath);
             }
-            catch
+            catch (Exception cleanupEx) when (cleanupEx is IOException or UnauthorizedAccessException)
             {
                 // Ignore cleanup failure
             }

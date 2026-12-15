@@ -70,6 +70,12 @@ public sealed class AccelerationGraphControl : FrameworkElement
     private double _cachedDpiScale;
     private FormattedText[]? _cachedYTickTexts;
     private FormattedText[]? _cachedXTickTexts;
+    private StreamGeometry? _cachedCurveGeometry;
+    private double _cachedPlotW;
+    private double _cachedPlotH;
+    private double _cachedCurveParam;
+    private double _cachedMaxAccelParam;
+    private double _cachedThresholdParam;
 
     public double AccelerationCurve
     {
@@ -131,16 +137,17 @@ public sealed class AccelerationGraphControl : FrameworkElement
         set => SetValue(GraphDotProperty, value);
     }
 
-    protected override void OnRender(DrawingContext dc)
+    protected override void OnRender(DrawingContext drawingContext)
     {
-        base.OnRender(dc);
+        ArgumentNullException.ThrowIfNull(drawingContext);
+        base.OnRender(drawingContext);
 
         double w = ActualWidth;
         double h = ActualHeight;
         if (w < 40 || h < 30) return;
 
         var borderPen = GetOrCreatePen(GraphBorder, ref _cachedBorderBrush, ref _cachedBorderPen, 1.0, dashed: false, rounded: false);
-        dc.DrawRectangle(GraphBackground, borderPen, new Rect(0.5, 0.5, w - 1.0, h - 1.0));
+        drawingContext.DrawRectangle(GraphBackground, borderPen, new Rect(0.5, 0.5, w - 1.0, h - 1.0));
 
         const double padLeft = 42.0;
         const double padRight = 14.0;
@@ -150,34 +157,36 @@ public sealed class AccelerationGraphControl : FrameworkElement
         double plotW = Math.Max(10.0, w - padLeft - padRight);
         double plotH = Math.Max(10.0, h - padTop - padBottom);
 
-        const double maxSpeed = AccelerationEngine.ReferenceMaxSpeedClicksPerSec;
-        double MapX(double speed) => padLeft + (Math.Clamp(speed, 0.0, maxSpeed) / maxSpeed) * plotW;
-        double MapY(double mult) => padTop + plotH - ((Math.Clamp(mult, 1.0, 12.0) - 1.0) / 11.0) * plotH;
+        double speedThreshold = double.IsFinite(SpeedThreshold) ? SpeedThreshold : 0.0;
+        double accelCurve = double.IsFinite(AccelerationCurve) ? AccelerationCurve : 2.10;
+        double maxAccel = double.IsFinite(MaxAcceleration) ? MaxAcceleration : 6.0;
 
         var gridPen = GetOrCreatePen(GraphGrid, ref _cachedGridBrush, ref _cachedGridPen, 1.0, dashed: false, rounded: false);
         double dpiScale = VisualTreeHelper.GetDpi(this).PixelsPerDip;
+        if (dpiScale <= 0.0 || !double.IsFinite(dpiScale))
+            dpiScale = 1.0;
         EnsureAxisTextCache(GraphAxisText, dpiScale);
 
         // Horizontal Y-axis gridlines & labels: 12x, 6x, 1x
         for (int i = 0; i < YTicks.Length; i++)
         {
-            double y = Math.Round(MapY(YTicks[i].Value)) + 0.5;
-            dc.DrawLine(gridPen, new Point(padLeft, y), new Point(padLeft + plotW, y));
+            double y = SnapToPixelCenter(MapY(YTicks[i].Value, padTop, plotH), dpiScale);
+            drawingContext.DrawLine(gridPen, new Point(padLeft, y), new Point(padLeft + plotW, y));
 
             FormattedText text = _cachedYTickTexts![i];
-            dc.DrawText(text, new Point(padLeft - text.Width - 6.0, y - text.Height / 2.0));
+            drawingContext.DrawText(text, new Point(padLeft - text.Width - 6.0, y - text.Height / 2.0));
         }
 
         // Vertical dashed threshold guideline
-        double threshX = Math.Round(MapX(SpeedThreshold)) + 0.5;
+        double threshX = SnapToPixelCenter(MapX(speedThreshold, padLeft, plotW), dpiScale);
         var dashedPen = GetOrCreatePen(GraphThresholdLine, ref _cachedThresholdBrush, ref _cachedDashedPen, 1.0, dashed: true, rounded: false);
-        dc.DrawLine(dashedPen, new Point(threshX, padTop), new Point(threshX, padTop + plotH));
+        drawingContext.DrawLine(dashedPen, new Point(threshX, padTop), new Point(threshX, padTop + plotH));
 
         // Bottom X-axis labels: 0, 5, 10, 15 clicks/s
         for (int i = 0; i < XTicks.Length; i++)
         {
             var (xVal, _, alignRight) = XTicks[i];
-            double x = MapX(xVal);
+            double x = MapX(xVal, padLeft, plotW);
             FormattedText text = _cachedXTickTexts![i];
 
             double textX = alignRight
@@ -187,32 +196,77 @@ public sealed class AccelerationGraphControl : FrameworkElement
             if (xVal == 0.0)
                 textX = padLeft;
 
-            dc.DrawText(text, new Point(textX, padTop + plotH + 4.0));
+            drawingContext.DrawText(text, new Point(textX, padTop + plotH + 4.0));
         }
 
         // Smooth acceleration curve from 0 to ReferenceMaxSpeedClicksPerSec
+        StreamGeometry geometry = GetOrCreateCurveGeometry(padLeft, padTop, plotW, plotH, speedThreshold, accelCurve, maxAccel);
+        var curvePen = GetOrCreatePen(GraphCurve, ref _cachedCurveBrush, ref _cachedCurvePen, 2.0, dashed: false, rounded: true);
+        drawingContext.DrawGeometry(null, curvePen, geometry);
+
+        // Threshold dot on curve at (SpeedThreshold, 1x)
+        double dotY = MapY(1.0, padTop, plotH);
+        drawingContext.DrawEllipse(GraphDot, null, new Point(threshX, dotY), 2.8, 2.8);
+    }
+
+    private static double SnapToPixelCenter(double dipCoord, double dpiScale) =>
+        (Math.Round(dipCoord * dpiScale) + 0.5) / dpiScale;
+
+    private static double MapX(double speed, double padLeft, double plotW)
+    {
+        const double maxSpeed = AccelerationEngine.ReferenceMaxSpeedClicksPerSec;
+        return padLeft + (Math.Clamp(speed, 0.0, maxSpeed) / maxSpeed) * plotW;
+    }
+
+    private static double MapY(double mult, double padTop, double plotH)
+    {
+        return padTop + plotH - ((Math.Clamp(mult, 1.0, 12.0) - 1.0) / 11.0) * plotH;
+    }
+
+    private StreamGeometry GetOrCreateCurveGeometry(
+        double padLeft,
+        double padTop,
+        double plotW,
+        double plotH,
+        double speedThreshold,
+        double accelCurve,
+        double maxAccel)
+    {
+        if (_cachedCurveGeometry is not null &&
+            _cachedPlotW == plotW &&
+            _cachedPlotH == plotH &&
+            _cachedThresholdParam == speedThreshold &&
+            _cachedCurveParam == accelCurve &&
+            _cachedMaxAccelParam == maxAccel)
+        {
+            return _cachedCurveGeometry;
+        }
+
+        const double maxSpeed = AccelerationEngine.ReferenceMaxSpeedClicksPerSec;
+        const double step = 0.25;
+
         var geometry = new StreamGeometry();
         using (var ctx = geometry.Open())
         {
-            const double step = 0.25;
-            double firstMult = AccelerationEngine.ComputeMultiplier(0.0, SpeedThreshold, AccelerationCurve, MaxAcceleration);
-            ctx.BeginFigure(new Point(MapX(0.0), MapY(firstMult)), isFilled: false, isClosed: false);
+            double firstMult = AccelerationEngine.ComputeMultiplier(0.0, speedThreshold, accelCurve, maxAccel);
+            ctx.BeginFigure(new Point(MapX(0.0, padLeft, plotW), MapY(firstMult, padTop, plotH)), isFilled: false, isClosed: false);
 
             for (double s = step; s <= maxSpeed + 0.001; s += step)
             {
                 double speed = Math.Min(maxSpeed, s);
-                double mult = AccelerationEngine.ComputeMultiplier(speed, SpeedThreshold, AccelerationCurve, MaxAcceleration);
-                ctx.LineTo(new Point(MapX(speed), MapY(mult)), isStroked: true, isSmoothJoin: true);
+                double mult = AccelerationEngine.ComputeMultiplier(speed, speedThreshold, accelCurve, maxAccel);
+                ctx.LineTo(new Point(MapX(speed, padLeft, plotW), MapY(mult, padTop, plotH)), isStroked: true, isSmoothJoin: true);
             }
         }
         geometry.Freeze();
 
-        var curvePen = GetOrCreatePen(GraphCurve, ref _cachedCurveBrush, ref _cachedCurvePen, 2.0, dashed: false, rounded: true);
-        dc.DrawGeometry(null, curvePen, geometry);
-
-        // Threshold dot on curve at (SpeedThreshold, 1x)
-        double dotY = MapY(1.0);
-        dc.DrawEllipse(GraphDot, null, new Point(threshX, dotY), 2.8, 2.8);
+        _cachedCurveGeometry = geometry;
+        _cachedPlotW = plotW;
+        _cachedPlotH = plotH;
+        _cachedThresholdParam = speedThreshold;
+        _cachedCurveParam = accelCurve;
+        _cachedMaxAccelParam = maxAccel;
+        return geometry;
     }
 
     private void EnsureAxisTextCache(Brush axisBrush, double dpiScale)
@@ -271,7 +325,8 @@ public sealed class AccelerationGraphControl : FrameworkElement
             pen.EndLineCap = PenLineCap.Round;
             pen.LineJoin = PenLineJoin.Round;
         }
-        pen.Freeze();
+        if (pen.CanFreeze)
+            pen.Freeze();
 
         cachedBrush = brush;
         cachedPen = pen;

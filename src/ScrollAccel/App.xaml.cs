@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO;
 using System.Windows;
 using System.Windows.Threading;
@@ -8,16 +9,20 @@ using ScrollAccel.Tray;
 
 namespace ScrollAccel;
 
-public partial class App : Application
+public sealed partial class App : Application, IDisposable
 {
     private const string InstanceMutexName = @"Local\ScrollAccel.SingleInstance.Mutex";
     private const string ActivateEventName = @"Local\ScrollAccel.ShowSettings.Event";
+    private const long ActivateDebounceMs = 150;
 
+    private readonly long _activateDebounceTicks = Stopwatch.Frequency * ActivateDebounceMs / 1000;
     private Mutex? _instanceMutex;
     private bool _ownsMutex;
     private EventWaitHandle? _activateEvent;
     private RegisteredWaitHandle? _activateWaitRegistration;
+    private long _lastActivateSignalTicks;
     private volatile bool _exiting;
+    private int _disposedFlag;
 
     private AppSettings _currentSettings = AppSettings.CreateDefaults();
     private DeviceClassifier? _deviceClassifier;
@@ -30,11 +35,23 @@ public partial class App : Application
 
     protected override void OnStartup(StartupEventArgs e)
     {
+        ArgumentNullException.ThrowIfNull(e);
         base.OnStartup(e);
 
-        _instanceMutex = new Mutex(initiallyOwned: true, InstanceMutexName, out bool createdNew);
-        _ownsMutex = createdNew;
-        _activateEvent = new EventWaitHandle(initialState: false, EventResetMode.AutoReset, ActivateEventName);
+        bool createdNew;
+        try
+        {
+            _instanceMutex = new Mutex(initiallyOwned: true, InstanceMutexName, out createdNew);
+            _ownsMutex = createdNew;
+            _activateEvent = new EventWaitHandle(initialState: false, EventResetMode.AutoReset, ActivateEventName);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or WaitHandleCannotBeOpenedException or IOException)
+        {
+            ReleaseInstanceSyncObjects();
+            // Another instance in a higher-privileged context owns or conflicted on the kernel object; exit cleanly
+            Shutdown(0);
+            return;
+        }
 
         bool startInTray = e.Args.Any(arg =>
             string.Equals(arg, "--tray", StringComparison.OrdinalIgnoreCase) ||
@@ -53,15 +70,22 @@ public partial class App : Application
             _activateEvent,
             static (state, _) =>
             {
-                if (state is App app && !app._exiting)
+                if (state is not App app || app._exiting)
+                    return;
+
+                long now = Stopwatch.GetTimestamp();
+                long prev = Volatile.Read(ref app._lastActivateSignalTicks);
+                if (prev != 0 && (now - prev) < app._activateDebounceTicks)
+                    return;
+
+                if (Interlocked.CompareExchange(ref app._lastActivateSignalTicks, now, prev) == prev)
                     app.Dispatcher.BeginInvoke(app.ShowSettingsWindow);
             },
             this,
             Timeout.Infinite,
             executeOnlyOnce: false);
 
-        bool settingsFileExists = File.Exists(SettingsStore.DefaultFilePath);
-        _currentSettings = SettingsStore.Load();
+        _currentSettings = SettingsStore.Load(SettingsStore.DefaultFilePath, out bool settingsFileExists);
         if (!settingsFileExists)
         {
             _currentSettings.LaunchAtStartup = StartupService.IsLaunchAtStartupEnabled();
@@ -82,7 +106,7 @@ public partial class App : Application
             DispatcherPriority.Background,
             () =>
             {
-                if (_exiting) return;
+                if (_exiting || _hasAppliedRegistrySettings) return;
                 if (_currentSettings.LaunchAtStartup)
                     StartupService.SetLaunchAtStartup(true);
                 StartupService.ApplyTrayOverflowPreference(_currentSettings.HideIconInTrayOverflow);
@@ -104,28 +128,30 @@ public partial class App : Application
         if (_exiting || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
             return;
 
-        if (_settingsWindow is not null)
+        MainWindow? existing = Volatile.Read(ref _settingsWindow);
+        if (existing is not null)
         {
-            if (!_settingsWindow.IsVisible)
-                _settingsWindow.Show();
-            if (_settingsWindow.WindowState == WindowState.Minimized)
-                _settingsWindow.WindowState = WindowState.Normal;
-            _settingsWindow.Activate();
+            if (!existing.IsVisible)
+                existing.Show();
+            if (existing.WindowState == WindowState.Minimized)
+                existing.WindowState = WindowState.Normal;
+            existing.Activate();
             return;
         }
 
-        _settingsWindow = new MainWindow(_currentSettings, ApplySettings);
+        var window = new MainWindow(_currentSettings, ApplySettings);
+        Volatile.Write(ref _settingsWindow, window);
         if (_mouseHook is not null)
             _mouseHook.InputObserved += OnInputObserved;
 
-        _settingsWindow.Closed += (_, _) =>
+        window.Closed += (_, _) =>
         {
             if (_mouseHook is not null)
                 _mouseHook.InputObserved -= OnInputObserved;
-            _settingsWindow = null;
+            Volatile.Write(ref _settingsWindow, null);
         };
-        _settingsWindow.Show();
-        _settingsWindow.Activate();
+        window.Show();
+        window.Activate();
     }
 
     private void OnQuickToggleSetting(Action<AppSettings> mutator)
@@ -133,7 +159,7 @@ public partial class App : Application
         var updated = _currentSettings.Clone();
         mutator(updated);
         ApplySettings(updated);
-        _settingsWindow?.SyncAppliedSettings(updated);
+        Volatile.Read(ref _settingsWindow)?.SyncAppliedSettings(updated);
     }
 
     private void ApplySettings(AppSettings updated)
@@ -145,7 +171,7 @@ public partial class App : Application
         {
             SettingsStore.Save(_currentSettings);
         }
-        catch
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
         {
             // Best-effort save shouldn't crash the tray application
         }
@@ -169,9 +195,11 @@ public partial class App : Application
         _trayService?.UpdateState(_currentSettings);
     }
 
-    private void OnInputObserved(string status)
+    private void OnInputObserved(ScrollInputObservation observation)
     {
-        _settingsWindow?.UpdateLastInput(status);
+        if (_exiting)
+            return;
+        Volatile.Read(ref _settingsWindow)?.UpdateLastInput(observation);
     }
 
     private void OnSystemPreferenceChanged(object sender, UserPreferenceChangedEventArgs e)
@@ -193,6 +221,21 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        CleanupResources();
+        base.OnExit(e);
+    }
+
+    public void Dispose()
+    {
+        CleanupResources();
+        GC.SuppressFinalize(this);
+    }
+
+    private void CleanupResources()
+    {
+        if (Interlocked.Exchange(ref _disposedFlag, 1) != 0)
+            return;
+
         _exiting = true;
         SystemEvents.UserPreferenceChanged -= OnSystemPreferenceChanged;
 
@@ -204,17 +247,37 @@ public partial class App : Application
             _activateWaitRegistration = null;
         }
 
+        // Tear down tray icon, mouse hook, and raw input before releasing the single-instance mutex
+        // so a restarted instance cannot overlap hooks, Raw Input registration, or tray icons.
+        _trayService?.Dispose();
+        _trayService = null;
+        _mouseHook?.Dispose();
+        _mouseHook = null;
+        _deviceClassifier?.Dispose();
+        _deviceClassifier = null;
+
+        ReleaseInstanceSyncObjects();
+    }
+
+    private void ReleaseInstanceSyncObjects()
+    {
         _activateEvent?.Dispose();
+        _activateEvent = null;
+
         if (_ownsMutex && _instanceMutex is not null)
         {
-            try { _instanceMutex.ReleaseMutex(); } catch { }
+            try
+            {
+                _instanceMutex.ReleaseMutex();
+            }
+            catch (Exception ex) when (ex is ApplicationException or ObjectDisposedException)
+            {
+                // Ignore if mutex was already released or disposed
+            }
+            _ownsMutex = false;
         }
+
         _instanceMutex?.Dispose();
-
-        _trayService?.Dispose();
-        _mouseHook?.Dispose();
-        _deviceClassifier?.Dispose();
-
-        base.OnExit(e);
+        _instanceMutex = null;
     }
 }

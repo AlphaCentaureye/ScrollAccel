@@ -89,26 +89,29 @@ public partial class TrayContextMenuWindow : Window
 
         Deactivated += OnWindowDeactivated;
         PreviewKeyDown += OnWindowPreviewKeyDown;
+        MouseLeave += OnWindowMouseLeave;
         Closed += OnWindowClosed;
     }
 
     public void ShowAtCursor()
     {
         NativeMethods.GetCursorPos(out var cursorPx);
-        ShowAtAnchor(cursorPx, parentAnchorDip: null);
+        ShowAtAnchor(cursorPx, parentRectPx: null);
     }
 
-    private void ShowAtAnchor(NativeMethods.POINT screenAnchorPx, Rect? parentAnchorDip)
+    private void ShowAtAnchor(NativeMethods.POINT screenAnchorPx, NativeMethods.RECT? parentRectPx)
     {
         WindowStartupLocation = WindowStartupLocation.Manual;
-        new WindowInteropHelper(this).EnsureHandle();
+        IntPtr hwnd = new WindowInteropHelper(this).EnsureHandle();
 
         Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
-        PositionWithinMonitorWorkArea(screenAnchorPx, parentAnchorDip, DesiredSize.Width, DesiredSize.Height);
+        PositionWithinMonitorWorkArea(hwnd, screenAnchorPx, parentRectPx, DesiredSize.Width, DesiredSize.Height);
 
         Show();
         UpdateLayout();
-        PositionWithinMonitorWorkArea(screenAnchorPx, parentAnchorDip, ActualWidth, ActualHeight);
+        PositionWithinMonitorWorkArea(hwnd, screenAnchorPx, parentRectPx, ActualWidth, ActualHeight);
+        if (hwnd != IntPtr.Zero)
+            _ = NativeMethods.SetForegroundWindow(hwnd);
         Activate();
     }
 
@@ -121,18 +124,24 @@ public partial class TrayContextMenuWindow : Window
             return;
 
         int cornerPref = NativeMethods.DWMWCP_DONOTROUND;
-        NativeMethods.DwmSetWindowAttribute(
-            hwnd,
-            NativeMethods.DWMWA_WINDOW_CORNER_PREFERENCE,
-            ref cornerPref,
-            sizeof(int));
+        if (NativeMethods.DwmSetWindowAttribute(
+                hwnd,
+                NativeMethods.DWMWA_WINDOW_CORNER_PREFERENCE,
+                ref cornerPref,
+                sizeof(int)) < 0)
+        {
+            // Best-effort Windows 11 DWM corner preference
+        }
 
         int borderColor = NativeMethods.DWMWA_COLOR_NONE;
-        NativeMethods.DwmSetWindowAttribute(
-            hwnd,
-            NativeMethods.DWMWA_BORDER_COLOR,
-            ref borderColor,
-            sizeof(int));
+        if (NativeMethods.DwmSetWindowAttribute(
+                hwnd,
+                NativeMethods.DWMWA_BORDER_COLOR,
+                ref borderColor,
+                sizeof(int)) < 0)
+        {
+            // Best-effort Windows 11 DWM border preference
+        }
     }
 
     internal void CloseMenuTree()
@@ -297,11 +306,12 @@ public partial class TrayContextMenuWindow : Window
             _submenuTimer.Stop();
             _submenuTimer.Start();
         }
-        else if (_childSubmenu is not null)
+        else
         {
             _pendingSubmenuRow = null;
             _submenuTimer.Stop();
-            _submenuTimer.Start();
+            if (_childSubmenu is not null)
+                _submenuTimer.Start();
         }
     }
 
@@ -347,13 +357,21 @@ public partial class TrayContextMenuWindow : Window
             X = (int)Math.Round(rowTopLeftPx.X),
             Y = (int)Math.Round(rowTopLeftPx.Y)
         };
-        var parentBoundsDip = new Rect(Left, Top, ActualWidth, ActualHeight);
+        Point parentTopLeftPx = PointToScreen(new Point(0, 0));
+        Point parentBottomRightPx = PointToScreen(new Point(ActualWidth, ActualHeight));
+        var parentRectPx = new NativeMethods.RECT
+        {
+            Left = (int)Math.Round(parentTopLeftPx.X),
+            Top = (int)Math.Round(parentTopLeftPx.Y),
+            Right = (int)Math.Round(parentBottomRightPx.X),
+            Bottom = (int)Math.Round(parentBottomRightPx.Y)
+        };
 
         _openingSubmenu = true;
         try
         {
             _childSubmenu = new TrayContextMenuWindow(row.Entry.SubmenuItems, _isDark, parentMenu: this);
-            _childSubmenu.ShowAtAnchor(anchorPx, parentBoundsDip);
+            _childSubmenu.ShowAtAnchor(anchorPx, parentRectPx);
         }
         finally
         {
@@ -388,6 +406,8 @@ public partial class TrayContextMenuWindow : Window
 
         Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
         {
+            if (_isClosingTree)
+                return;
             TrayContextMenuWindow root = GetRootMenu();
             if (!root._isClosingTree && !root.IsAnyMenuActive())
                 root.CloseSubtree();
@@ -430,7 +450,11 @@ public partial class TrayContextMenuWindow : Window
                 {
                     e.Handled = true;
                     OpenSubmenuForRow(_interactiveRows[_highlightedIndex]);
-                    _childSubmenu?.SelectFirstItem();
+                    if (_childSubmenu is not null)
+                    {
+                        _childSubmenu.Activate();
+                        _childSubmenu.SelectFirstItem();
+                    }
                 }
                 break;
 
@@ -454,75 +478,144 @@ public partial class TrayContextMenuWindow : Window
         }
     }
 
+    private void OnWindowMouseLeave(object? sender, MouseEventArgs e)
+    {
+        if (_childSubmenu is null)
+        {
+            _pendingSubmenuRow = null;
+            _submenuTimer.Stop();
+            SetHighlightedIndex(-1);
+        }
+    }
+
     private void OnWindowClosed(object? sender, EventArgs e)
     {
+        _isClosingTree = true;
         _submenuTimer.Stop();
         _submenuTimer.Tick -= OnSubmenuTimerTick;
         Deactivated -= OnWindowDeactivated;
         PreviewKeyDown -= OnWindowPreviewKeyDown;
+        MouseLeave -= OnWindowMouseLeave;
         Closed -= OnWindowClosed;
 
         if (_parentMenu is not null && ReferenceEquals(_parentMenu._childSubmenu, this))
             _parentMenu._childSubmenu = null;
 
-        _parentMenu = null;
+        var child = _childSubmenu;
         _childSubmenu = null;
+        if (child is not null && !child._isClosingTree)
+            child.CloseSubtree();
+
+        _parentMenu = null;
         _pendingSubmenuRow = null;
         _interactiveRows.Clear();
     }
 
     private void PositionWithinMonitorWorkArea(
+        IntPtr hwnd,
         NativeMethods.POINT screenAnchorPx,
-        Rect? parentBoundsDip,
-        double width,
-        double height)
+        NativeMethods.RECT? parentRectPx,
+        double widthDip,
+        double heightDip)
     {
-        var source = PresentationSource.FromVisual(this);
-        Matrix fromDevice = source?.CompositionTarget?.TransformFromDevice ?? Matrix.Identity;
-
-        Point anchorDip = fromDevice.Transform(new Point(screenAnchorPx.X, screenAnchorPx.Y));
-
         IntPtr hMonitor = NativeMethods.MonitorFromPoint(screenAnchorPx, NativeMethods.MONITOR_DEFAULTTONEAREST);
-        var mi = new NativeMethods.MONITORINFO { CbSize = (uint)System.Runtime.InteropServices.Marshal.SizeOf<NativeMethods.MONITORINFO>() };
+        var mi = new NativeMethods.MONITORINFO
+        {
+            CbSize = (uint)System.Runtime.InteropServices.Marshal.SizeOf<NativeMethods.MONITORINFO>()
+        };
 
-        Rect workDip;
+        NativeMethods.RECT workAreaPx;
         if (hMonitor != IntPtr.Zero && NativeMethods.GetMonitorInfoW(hMonitor, ref mi))
         {
-            Point topLeft = fromDevice.Transform(new Point(mi.RcWork.Left, mi.RcWork.Top));
-            Point bottomRight = fromDevice.Transform(new Point(mi.RcWork.Right, mi.RcWork.Bottom));
-            workDip = new Rect(topLeft, bottomRight);
+            workAreaPx = mi.RcWork;
         }
         else
         {
-            workDip = SystemParameters.WorkArea;
+            Rect fallbackWork = SystemParameters.WorkArea;
+            workAreaPx = new NativeMethods.RECT
+            {
+                Left = (int)Math.Round(fallbackWork.Left),
+                Top = (int)Math.Round(fallbackWork.Top),
+                Right = (int)Math.Round(fallbackWork.Right),
+                Bottom = (int)Math.Round(fallbackWork.Bottom)
+            };
         }
 
-        double targetLeft;
-        double targetTop;
-
-        if (parentBoundsDip is Rect parent)
+        double scale = 1.0;
+        if (hMonitor != IntPtr.Zero &&
+            NativeMethods.GetDpiForMonitor(hMonitor, NativeMethods.MDT_EFFECTIVE_DPI, out uint dpiX, out _) == 0 &&
+            dpiX > 0)
         {
-            double rightSideLeft = parent.Right - 2;
-            targetLeft = rightSideLeft + width <= workDip.Right
+            scale = dpiX / 96.0;
+        }
+        else
+        {
+            var source = PresentationSource.FromVisual(this);
+            if (source?.CompositionTarget is not null)
+                scale = source.CompositionTarget.TransformToDevice.M11;
+        }
+
+        int widthPx = Math.Max(1, (int)Math.Ceiling(widthDip * scale));
+        int heightPx = Math.Max(1, (int)Math.Ceiling(heightDip * scale));
+
+        var (leftPx, topPx) = ComputePositionPx(screenAnchorPx, parentRectPx, workAreaPx, widthPx, heightPx, scale);
+
+        var currentSource = PresentationSource.FromVisual(this);
+        Matrix fromDevice = currentSource?.CompositionTarget?.TransformFromDevice ?? Matrix.Identity;
+        Point dipPos = fromDevice.Transform(new Point(leftPx, topPx));
+        Left = dipPos.X;
+        Top = dipPos.Y;
+
+        if (hwnd != IntPtr.Zero)
+        {
+            _ = NativeMethods.SetWindowPos(
+                hwnd,
+                IntPtr.Zero,
+                leftPx,
+                topPx,
+                0,
+                0,
+                NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOZORDER | NativeMethods.SWP_NOACTIVATE);
+        }
+    }
+
+    internal static (int LeftPx, int TopPx) ComputePositionPx(
+        NativeMethods.POINT anchorPx,
+        NativeMethods.RECT? parentRectPx,
+        NativeMethods.RECT workAreaPx,
+        int widthPx,
+        int heightPx,
+        double scale)
+    {
+        int overlapX = (int)Math.Round(2.0 * scale);
+        int offsetY = (int)Math.Round(4.0 * scale);
+        int targetLeft;
+        int targetTop;
+
+        if (parentRectPx is NativeMethods.RECT parent)
+        {
+            int rightSideLeft = parent.Right - overlapX;
+            targetLeft = rightSideLeft + widthPx <= workAreaPx.Right
                 ? rightSideLeft
-                : parent.Left - width + 2;
-            targetTop = anchorDip.Y - 4;
+                : parent.Left - widthPx + overlapX;
+            targetTop = anchorPx.Y - offsetY;
         }
         else
         {
-            targetLeft = anchorDip.X + width <= workDip.Right
-                ? anchorDip.X
-                : anchorDip.X - width;
-            targetTop = anchorDip.Y + height <= workDip.Bottom
-                ? anchorDip.Y
-                : anchorDip.Y - height;
+            targetLeft = anchorPx.X + widthPx <= workAreaPx.Right
+                ? anchorPx.X
+                : anchorPx.X - widthPx;
+            targetTop = anchorPx.Y + heightPx <= workAreaPx.Bottom
+                ? anchorPx.Y
+                : anchorPx.Y - heightPx;
         }
 
-        double maxLeft = Math.Max(workDip.Left, workDip.Right - width);
-        double maxTop = Math.Max(workDip.Top, workDip.Bottom - height);
+        int maxLeft = Math.Max(workAreaPx.Left, workAreaPx.Right - widthPx);
+        int maxTop = Math.Max(workAreaPx.Top, workAreaPx.Bottom - heightPx);
 
-        Left = Math.Clamp(targetLeft, workDip.Left, maxLeft);
-        Top = Math.Clamp(targetTop, workDip.Top, maxTop);
+        return (
+            Math.Clamp(targetLeft, workAreaPx.Left, maxLeft),
+            Math.Clamp(targetTop, workAreaPx.Top, maxTop));
     }
 
     private static SolidColorBrush CreateFrozenBrush(byte r, byte g, byte b)

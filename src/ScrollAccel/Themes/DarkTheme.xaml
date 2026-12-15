@@ -10,7 +10,6 @@
     <!-- Text -->
     <SolidColorBrush x:Key="PrimaryTextBrush" Color="#F0F0F0" po:Freeze="True" />
     <SolidColorBrush x:Key="SectionHeaderBrush" Color="#D4D4D4" po:Freeze="True" />
-    <SolidColorBrush x:Key="SecondaryTextBrush" Color="#9A9A9A" po:Freeze="True" />
     <SolidColorBrush x:Key="DisabledTextBrush" Color="#6E6E6E" po:Freeze="True" />
 
     <!-- Accent -->

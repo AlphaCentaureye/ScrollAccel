@@ -40,25 +40,28 @@ public sealed class SmoothScrollWorkerTests
     public void Submit_SmoothMode_FastSpeedHasLongerMomentumThanSlowSpeed()
     {
         int slowTotal = 0;
-        using var slowWorker = new SmoothScrollWorker(delta => Interlocked.Add(ref slowTotal, delta));
-        slowWorker.Submit(120.0, enableSmoothMomentum: true, glideDurationMs: 240, speedClicksPerSec: 0.0);
+        using var slowDone = new ManualResetEventSlim(false);
+        using var slowWorker = new SmoothScrollWorker(delta =>
+        {
+            if (Interlocked.Add(ref slowTotal, delta) >= 120)
+                slowDone.Set();
+        });
 
         int fastTotal = 0;
         using var fastWorker = new SmoothScrollWorker(delta => Interlocked.Add(ref fastTotal, delta));
-        fastWorker.Submit(120.0, enableSmoothMomentum: true, glideDurationMs: 240, speedClicksPerSec: 15.0);
 
-        // At ~130ms, slow (duration ~84ms) should be finished while fast (duration ~312ms) is still gliding
-        Thread.Sleep(130);
-        int slowAtMid = Volatile.Read(ref slowTotal);
-        int fastAtMid = Volatile.Read(ref fastTotal);
+        fastWorker.Submit(120.0, enableSmoothMomentum: true, glideDurationMs: 280, speedClicksPerSec: 15.0);
+        slowWorker.Submit(120.0, enableSmoothMomentum: true, glideDurationMs: 280, speedClicksPerSec: 0.0);
+
+        Assert.True(slowDone.Wait(2000));
+        int fastAtSlowDone = Volatile.Read(ref fastTotal);
 
         var deadline = DateTime.UtcNow.AddSeconds(2);
-        while ((Volatile.Read(ref slowTotal) < 120 || Volatile.Read(ref fastTotal) < 120) && DateTime.UtcNow < deadline)
+        while (Volatile.Read(ref fastTotal) < 120 && DateTime.UtcNow < deadline)
             Thread.Sleep(15);
 
-        Assert.Equal(120, slowAtMid);
-        Assert.InRange(fastAtMid, 1, 119);
         Assert.Equal(120, Volatile.Read(ref slowTotal));
+        Assert.InRange(fastAtSlowDone, 0, 119);
         Assert.Equal(120, Volatile.Read(ref fastTotal));
     }
 
@@ -95,5 +98,257 @@ public sealed class SmoothScrollWorkerTests
             Thread.Sleep(10);
 
         Assert.Equal(-120, Volatile.Read(ref totalEmitted));
+    }
+
+    [Fact]
+    public void Submit_SmoothMode_MoreThanMaxSlots_FoldsRemainderAndCompletes()
+    {
+        int totalEmitted = 0;
+        using var worker = new SmoothScrollWorker(delta => Interlocked.Add(ref totalEmitted, delta));
+
+        for (int i = 0; i < 40; i++)
+        {
+            worker.Submit(10.0, enableSmoothMomentum: true, glideDurationMs: 40, speedClicksPerSec: 10.0);
+        }
+
+        var deadline = DateTime.UtcNow.AddSeconds(2);
+        while (Volatile.Read(ref totalEmitted) < 400 && DateTime.UtcNow < deadline)
+            Thread.Sleep(15);
+
+        Assert.Equal(400, Volatile.Read(ref totalEmitted));
+    }
+
+    [Fact]
+    public void CancelPending_StopsActiveSmoothGlide()
+    {
+        int totalEmitted = 0;
+        using var firstFrameSeen = new ManualResetEventSlim(false);
+        using var releaseFrame = new ManualResetEventSlim(false);
+        using var worker = new SmoothScrollWorker(delta =>
+        {
+            Interlocked.Add(ref totalEmitted, delta);
+            firstFrameSeen.Set();
+            releaseFrame.Wait(2000);
+        });
+
+        worker.Submit(1000.0, enableSmoothMomentum: true, glideDurationMs: 300, speedClicksPerSec: 15.0);
+        Assert.True(firstFrameSeen.Wait(2000));
+
+        worker.CancelPending();
+        int afterCancel = Volatile.Read(ref totalEmitted);
+        releaseFrame.Set();
+
+        Thread.Sleep(60);
+        int afterWait = Volatile.Read(ref totalEmitted);
+
+        Assert.Equal(afterCancel, afterWait);
+        Assert.InRange(afterWait, 1, 999);
+    }
+
+    [Fact]
+    public void Submit_DirectMode_ExtremePositiveDeltaClampsWithoutWraparound()
+    {
+        long totalEmitted = 0;
+        using var worker = new SmoothScrollWorker(delta => Interlocked.Add(ref totalEmitted, delta));
+
+        worker.Submit((double)int.MaxValue + 5000.0, enableSmoothMomentum: false, glideDurationMs: 0);
+
+        var deadline = DateTime.UtcNow.AddSeconds(2);
+        while (Volatile.Read(ref totalEmitted) == 0 && DateTime.UtcNow < deadline)
+            Thread.Sleep(10);
+
+        Assert.Equal(int.MaxValue, Volatile.Read(ref totalEmitted));
+    }
+
+    [Fact]
+    public void Submit_DirectMode_DirectionReversalWhilePendingDeltaQueued_DiscardsOldDirection()
+    {
+        using var firstInjectionStarted = new ManualResetEventSlim(false);
+        using var releaseFirstInjection = new ManualResetEventSlim(false);
+        var emitted = new List<int>();
+        object listLock = new();
+        int callCount = 0;
+
+        using var worker = new SmoothScrollWorker(delta =>
+        {
+            if (Interlocked.Increment(ref callCount) == 1)
+            {
+                firstInjectionStarted.Set();
+                releaseFirstInjection.Wait(2000);
+            }
+
+            lock (listLock)
+                emitted.Add(delta);
+        });
+
+        // First submit wakes worker and blocks inside callback
+        worker.Submit(10.0, enableSmoothMomentum: false, glideDurationMs: 0);
+        Assert.True(firstInjectionStarted.Wait(2000));
+
+        // Queue positive delta while worker is blocked, then immediately reverse direction
+        worker.Submit(240.0, enableSmoothMomentum: false, glideDurationMs: 0);
+        worker.Submit(-120.0, enableSmoothMomentum: false, glideDurationMs: 0);
+
+        releaseFirstInjection.Set();
+
+        var deadline = DateTime.UtcNow.AddSeconds(2);
+        while (DateTime.UtcNow < deadline)
+        {
+            lock (listLock)
+            {
+                if (emitted.Contains(-120))
+                    break;
+            }
+            Thread.Sleep(10);
+        }
+
+        lock (listLock)
+        {
+            Assert.Equal([10, -120], emitted);
+        }
+    }
+
+    [Fact]
+    public void Submit_SmoothMode_MidGlideDirectionReversal_CancelsOpposingMomentum()
+    {
+        int positiveEmitted = 0;
+        int negativeEmitted = 0;
+        using var positiveSeen = new ManualResetEventSlim(false);
+        using var worker = new SmoothScrollWorker(delta =>
+        {
+            if (delta > 0)
+            {
+                Interlocked.Add(ref positiveEmitted, delta);
+                positiveSeen.Set();
+            }
+            else
+            {
+                Interlocked.Add(ref negativeEmitted, delta);
+            }
+        });
+
+        worker.Submit(1000.0, enableSmoothMomentum: true, glideDurationMs: 300, speedClicksPerSec: 15.0);
+        Assert.True(positiveSeen.Wait(2000));
+        worker.Submit(-120.0, enableSmoothMomentum: true, glideDurationMs: 60, speedClicksPerSec: 0.0);
+
+        var deadline = DateTime.UtcNow.AddSeconds(2);
+        while (Volatile.Read(ref negativeEmitted) > -120 && DateTime.UtcNow < deadline)
+            Thread.Sleep(15);
+
+        Assert.Equal(-120, Volatile.Read(ref negativeEmitted));
+        Assert.InRange(Volatile.Read(ref positiveEmitted), 1, 999);
+    }
+
+    [Fact]
+    public void Submit_ModeTransitions_SmoothToDirectAndBack_ResetPriorRemainder()
+    {
+        int totalEmitted = 0;
+        int callCount = 0;
+        using var firstSmoothStarted = new ManualResetEventSlim(false);
+        using var releaseFirstSmooth = new ManualResetEventSlim(false);
+        using var worker = new SmoothScrollWorker(delta =>
+        {
+            Interlocked.Add(ref totalEmitted, delta);
+            if (Interlocked.Increment(ref callCount) == 1)
+            {
+                firstSmoothStarted.Set();
+                releaseFirstSmooth.Wait(2000);
+            }
+        });
+
+        worker.Submit(500.0, enableSmoothMomentum: true, glideDurationMs: 300, speedClicksPerSec: 15.0);
+        Assert.True(firstSmoothStarted.Wait(2000));
+        int beforeSwitch = Volatile.Read(ref totalEmitted);
+
+        // Switching to Direct Mode clears active smooth impulses while first frame callback is paused
+        worker.Submit(60.0, enableSmoothMomentum: false, glideDurationMs: 0);
+        releaseFirstSmooth.Set();
+
+        var deadline = DateTime.UtcNow.AddSeconds(2);
+        while (Volatile.Read(ref totalEmitted) < beforeSwitch + 60 && DateTime.UtcNow < deadline)
+            Thread.Sleep(10);
+
+        Thread.Sleep(50);
+        int afterDirect = Volatile.Read(ref totalEmitted);
+        Assert.Equal(beforeSwitch + 60, afterDirect);
+
+        // Switching back to Smooth Mode works cleanly
+        worker.Submit(120.0, enableSmoothMomentum: true, glideDurationMs: 40, speedClicksPerSec: 0.0);
+        deadline = DateTime.UtcNow.AddSeconds(2);
+        while (Volatile.Read(ref totalEmitted) < afterDirect + 120 && DateTime.UtcNow < deadline)
+            Thread.Sleep(10);
+
+        Assert.Equal(afterDirect + 120, Volatile.Read(ref totalEmitted));
+    }
+
+    [Fact]
+    public void Submit_NonFiniteAndTinyDeltas_AreIgnored_AndThrowingCallbackDoesNotKillWorker()
+    {
+        int goodEmitted = 0;
+        int callIndex = 0;
+        using var firstAttempted = new ManualResetEventSlim(false);
+        using var worker = new SmoothScrollWorker(delta =>
+        {
+            if (Interlocked.Increment(ref callIndex) == 1)
+            {
+                firstAttempted.Set();
+                throw new InvalidOperationException("Simulated injection failure");
+            }
+            Interlocked.Add(ref goodEmitted, delta);
+        });
+
+        worker.Submit(double.NaN, enableSmoothMomentum: false, glideDurationMs: 0);
+        worker.Submit(double.PositiveInfinity, enableSmoothMomentum: true, glideDurationMs: 60);
+        worker.Submit(0.0005, enableSmoothMomentum: false, glideDurationMs: 0);
+
+        // First valid call throws; worker must stay alive for the second valid call
+        worker.Submit(40.0, enableSmoothMomentum: false, glideDurationMs: 0);
+        Assert.True(firstAttempted.Wait(2000));
+        Thread.Sleep(15);
+
+        worker.Submit(80.0, enableSmoothMomentum: false, glideDurationMs: 0);
+
+        var deadline = DateTime.UtcNow.AddSeconds(2);
+        while (Volatile.Read(ref goodEmitted) < 80 && DateTime.UtcNow < deadline)
+            Thread.Sleep(10);
+
+        Assert.Equal(80, Volatile.Read(ref goodEmitted));
+    }
+
+    [Fact]
+    public void Submit_SmoothMode_HugeFiniteDelta_ClampsWithoutLeavingHugeRemainder()
+    {
+        long totalEmitted = 0;
+        using var worker = new SmoothScrollWorker(delta => Interlocked.Add(ref totalEmitted, delta));
+
+        worker.Submit(1e20, enableSmoothMomentum: true, glideDurationMs: 20, speedClicksPerSec: 0.0);
+
+        var deadline = DateTime.UtcNow.AddSeconds(2);
+        while (Volatile.Read(ref totalEmitted) < int.MaxValue && DateTime.UtcNow < deadline)
+            Thread.Sleep(15);
+
+        Assert.Equal(int.MaxValue, Volatile.Read(ref totalEmitted));
+
+        // Subsequent small scroll should emit cleanly without huge leftover remainder
+        worker.Submit(-120.0, enableSmoothMomentum: false, glideDurationMs: 0);
+        deadline = DateTime.UtcNow.AddSeconds(2);
+        while (Volatile.Read(ref totalEmitted) > (long)int.MaxValue - 120 && DateTime.UtcNow < deadline)
+            Thread.Sleep(10);
+
+        Assert.Equal((long)int.MaxValue - 120, Volatile.Read(ref totalEmitted));
+    }
+
+    [Fact]
+    public void Dispose_IsIdempotentAcrossThreads_AndPostDisposeCallsAreNoOps()
+    {
+        int totalEmitted = 0;
+        var worker = new SmoothScrollWorker(delta => Interlocked.Add(ref totalEmitted, delta));
+
+        Parallel.For(0, 8, _ => worker.Dispose());
+        worker.Submit(120.0, enableSmoothMomentum: false, glideDurationMs: 0);
+        worker.CancelPending();
+
+        Thread.Sleep(30);
+        Assert.Equal(0, Volatile.Read(ref totalEmitted));
     }
 }

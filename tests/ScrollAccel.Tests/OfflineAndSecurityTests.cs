@@ -2,6 +2,7 @@ using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using ScrollAccel.Models;
+using ScrollAccel.Services;
 using Xunit;
 
 namespace ScrollAccel.Tests;
@@ -127,5 +128,51 @@ public sealed class OfflineAndSecurityTests
             if (Directory.Exists(tempDir))
                 Directory.Delete(tempDir, recursive: true);
         }
+    }
+
+    [Fact]
+    public void Assembly_NoTypeOrPInvokeOverridesSystem32DllImportSearchPath()
+    {
+        var appAssembly = typeof(AppSettings).Assembly;
+
+        foreach (Type type in appAssembly.GetTypes())
+        {
+            var typeAttr = type.GetCustomAttribute<DefaultDllImportSearchPathsAttribute>();
+            if (typeAttr is not null)
+                Assert.Equal(DllImportSearchPath.System32, typeAttr.Paths);
+
+            foreach (var method in type.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.DeclaredOnly))
+            {
+                var methodAttr = method.GetCustomAttribute<DefaultDllImportSearchPathsAttribute>();
+                if (methodAttr is not null)
+                    Assert.Equal(DllImportSearchPath.System32, methodAttr.Paths);
+            }
+        }
+    }
+
+    [Fact]
+    public void StartupService_ValidatesExecutablePathsAndNotifyIconMatching()
+    {
+        Assert.True(StartupService.IsValidExecutablePath(@"C:\Program Files\ScrollAccel\ScrollAccel.exe"));
+        Assert.False(StartupService.IsValidExecutablePath(null));
+        Assert.False(StartupService.IsValidExecutablePath(@"relative\ScrollAccel.exe"));
+        Assert.False(StartupService.IsValidExecutablePath(@"C:\Tools\ScrollAccel.bat"));
+        Assert.False(StartupService.IsValidExecutablePath("C:\\Tools\\\"ScrollAccel.exe"));
+        Assert.False(StartupService.IsValidExecutablePath("C:\\Tools\\ScrollAccel.exe\n"));
+        Assert.False(StartupService.IsValidExecutablePath("C:\\Tools\\ScrollAccel.exe\0"));
+
+        // Exact tooltip match
+        Assert.True(StartupService.IsMatchingNotifyIconEntry("ScrollAccel", null, @"C:\Apps\ScrollAccel.exe", "ScrollAccel.exe"));
+        Assert.True(StartupService.IsMatchingNotifyIconEntry("ScrollAccel (Disabled)", null, @"C:\Apps\ScrollAccel.exe", "ScrollAccel.exe"));
+
+        // KnownFolder GUID prefix from Windows 11 NotifyIconSettings
+        Assert.True(StartupService.IsMatchingNotifyIconEntry(null, "{6D809377-6AF0-444B-8957-A3773F02200E}\\ScrollAccel\\ScrollAccel.exe", @"C:\Apps\ScrollAccel.exe", "ScrollAccel.exe"));
+
+        // Unrelated rooted path with same filename or null processPath should NOT match
+        Assert.False(StartupService.IsMatchingNotifyIconEntry("OtherApp", @"D:\Other\ScrollAccel.exe", @"C:\Apps\ScrollAccel.exe", "ScrollAccel.exe"));
+        Assert.False(StartupService.IsMatchingNotifyIconEntry("OtherApp", @"D:\Other\ScrollAccel.exe", null, "ScrollAccel.exe"));
+
+        // Matching rooted path should match
+        Assert.True(StartupService.IsMatchingNotifyIconEntry("OtherApp", "\"C:\\Apps\\ScrollAccel.exe\"", @"C:\Apps\ScrollAccel.exe", "ScrollAccel.exe"));
     }
 }

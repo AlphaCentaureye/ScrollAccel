@@ -17,6 +17,8 @@ public partial class ConfirmDialog : Window
 
     public static bool Show(Window owner, string title, string message, string confirmButtonText)
     {
+        ArgumentNullException.ThrowIfNull(owner);
+
         var dialog = new ConfirmDialog(title, message, confirmButtonText)
         {
             Owner = owner
@@ -32,11 +34,14 @@ public partial class ConfirmDialog : Window
         if (hwnd != IntPtr.Zero)
         {
             int cornerPref = NativeMethods.DWMWCP_ROUNDSMALL;
-            NativeMethods.DwmSetWindowAttribute(
-                hwnd,
-                NativeMethods.DWMWA_WINDOW_CORNER_PREFERENCE,
-                ref cornerPref,
-                sizeof(int));
+            if (NativeMethods.DwmSetWindowAttribute(
+                    hwnd,
+                    NativeMethods.DWMWA_WINDOW_CORNER_PREFERENCE,
+                    ref cornerPref,
+                    sizeof(int)) < 0)
+            {
+                // Best-effort Windows 11 DWM corner preference
+            }
         }
     }
 

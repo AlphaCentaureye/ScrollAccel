@@ -103,4 +103,95 @@ public sealed class AccelerationEngineTests
         Assert.Equal(1.0, r2.Multiplier, 5);
         Assert.True(double.IsFinite(r2.TargetDelta));
     }
+
+    [Fact]
+    public void ProcessWheelTick_IntMinValueDelta_DoesNotOverflow()
+    {
+        var engine = new AccelerationEngine();
+        var settings = AppSettings.CreateDefaults();
+
+        var result = engine.ProcessWheelTick(int.MinValue, 1000, Stopwatch.Frequency, settings, 3);
+
+        Assert.True(double.IsFinite(result.TargetDelta));
+        Assert.True(double.IsFinite(result.LinesScrolled));
+        Assert.True(result.TargetDelta < 0);
+    }
+
+    [Fact]
+    public void ComputeMultiplier_LinearCurveAndMaxSpeed_MatchesExactValues()
+    {
+        double midpoint = (3.0 + AccelerationEngine.ReferenceMaxSpeedClicksPerSec) / 2.0;
+        Assert.Equal(6.5, AccelerationEngine.ComputeMultiplier(midpoint, 3, 1.0, 12.0), 6);
+        Assert.Equal(12.0, AccelerationEngine.ComputeMultiplier(AccelerationEngine.ReferenceMaxSpeedClicksPerSec, 3, 2.5, 12.0), 6);
+    }
+
+    [Fact]
+    public void ProcessWheelTick_ZeroDelta_ReturnsBaselineZeroResult()
+    {
+        var engine = new AccelerationEngine();
+        var result = engine.ProcessWheelTick(0, 1000, Stopwatch.Frequency, AppSettings.CreateDefaults(), 3);
+
+        Assert.Equal(0.0, result.TargetDelta);
+        Assert.Equal(0.0, result.SpeedClicksPerSec);
+        Assert.Equal(1.0, result.Multiplier);
+        Assert.Equal(0.0, result.LinesScrolled);
+    }
+
+    [Fact]
+    public void ProcessWheelTick_FirstTickAtZeroTimestamp_StillAcceleratesSubsequentTick()
+    {
+        var engine = new AccelerationEngine();
+        var settings = AppSettings.CreateDefaults();
+        long freq = Stopwatch.Frequency;
+
+        var first = engine.ProcessWheelTick(120, 0, freq, settings, 3);
+        Assert.Equal(1.0, first.Multiplier, 5);
+
+        var second = engine.ProcessWheelTick(120, (long)(0.04 * freq), freq, settings, 3);
+        Assert.True(second.Multiplier > 1.0);
+        Assert.True(second.SpeedClicksPerSec > 0.0);
+    }
+
+    [Fact]
+    public void ProcessWheelTick_NonMonotonicTimestampAndReset_ClearSmoothedSpeed()
+    {
+        var engine = new AccelerationEngine();
+        var settings = AppSettings.CreateDefaults();
+        long freq = Stopwatch.Frequency;
+        long t0 = 100 * freq;
+
+        engine.ProcessWheelTick(120, t0, freq, settings, 3);
+        var fast = engine.ProcessWheelTick(120, t0 + (long)(0.04 * freq), freq, settings, 3);
+        Assert.True(fast.Multiplier > 1.0);
+
+        // Non-monotonic dt < 0 resets speed
+        var backward = engine.ProcessWheelTick(120, t0 + (long)(0.01 * freq), freq, settings, 3);
+        Assert.Equal(1.0, backward.Multiplier, 5);
+
+        // Build speed again, then Reset() clears speed even if next tick is close in time
+        engine.ProcessWheelTick(120, t0 + (long)(0.05 * freq), freq, settings, 3);
+        engine.Reset();
+        var afterReset = engine.ProcessWheelTick(120, t0 + (long)(0.08 * freq), freq, settings, 3);
+        Assert.Equal(1.0, afterReset.Multiplier, 5);
+    }
+
+    [Fact]
+    public void ProcessWheelTick_InvalidSystemLinesAndUnnormalizedLinesPerWheelTick_AreGuarded()
+    {
+        var engine = new AccelerationEngine();
+        var extremeSettings = new AppSettings
+        {
+            LinesPerWheelTick = double.NaN
+        };
+
+        // Invalid systemWheelScrollLines (<= 0) falls back to 3 (40 delta per line), NaN LinesPerWheelTick falls back to 1.0
+        var rNan = engine.ProcessWheelTick(120, 1000, Stopwatch.Frequency, extremeSettings, 0);
+        Assert.Equal(40.0, rNan.TargetDelta, 5);
+        Assert.Equal(1.0, rNan.LinesScrolled, 5);
+
+        extremeSettings.LinesPerWheelTick = 1e9;
+        var rClamped = engine.ProcessWheelTick(-120, 2000, Stopwatch.Frequency, extremeSettings, -2);
+        Assert.Equal(-400.0, rClamped.TargetDelta, 5);
+        Assert.Equal(10.0, rClamped.LinesScrolled, 5);
+    }
 }

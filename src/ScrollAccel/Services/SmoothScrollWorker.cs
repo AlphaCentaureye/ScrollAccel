@@ -15,7 +15,7 @@ public sealed class SmoothScrollWorker : IDisposable
         public double TotalDelta;
         public double EmittedSoFar;
         public long StartTicks;
-        public double DurationSeconds;
+        public double InvDurationTicks;
         public double EasePower;
     }
 
@@ -29,6 +29,7 @@ public sealed class SmoothScrollWorker : IDisposable
     private double _directRemainder;
     private double _glideRemainder;
     private long _pendingDirectDelta;
+    private int _activeImpulseCount;
     private int _currentDirection;
     private volatile bool _disposed;
 
@@ -54,7 +55,8 @@ public sealed class SmoothScrollWorker : IDisposable
         if (_disposed || !double.IsFinite(targetDelta) || Math.Abs(targetDelta) < 0.001)
             return;
 
-        int direction = targetDelta > 0 ? 1 : -1;
+        double clampedTargetDelta = Math.Clamp(targetDelta, int.MinValue, int.MaxValue);
+        int direction = clampedTargetDelta > 0 ? 1 : -1;
 
         if (!enableSmoothMomentum || glideDurationMs <= 0)
         {
@@ -63,12 +65,16 @@ public sealed class SmoothScrollWorker : IDisposable
                 if (_disposed) return;
 
                 if (_currentDirection != 0 && _currentDirection != direction)
+                {
                     _directRemainder = 0;
+                    _pendingDirectDelta = 0;
+                }
 
                 ClearImpulsesLocked();
                 _currentDirection = direction;
-                _directRemainder += targetDelta;
-                int emit = (int)Math.Truncate(_directRemainder);
+                _directRemainder = Math.Clamp(_directRemainder + clampedTargetDelta, int.MinValue, int.MaxValue);
+                double truncated = Math.Truncate(_directRemainder);
+                long emit = (long)Math.Clamp(truncated, int.MinValue, int.MaxValue);
                 _directRemainder -= emit;
                 if (emit != 0)
                 {
@@ -84,6 +90,7 @@ public sealed class SmoothScrollWorker : IDisposable
         double speedNorm = Math.Clamp(safeSpeed / AccelerationEngine.ReferenceMaxSpeedClicksPerSec, 0.0, 1.0);
         double baseDurationSec = Math.Clamp(glideDurationMs, 10, 300) / 1000.0;
         double durationSec = Math.Clamp(baseDurationSec * (0.35 + (0.95 * speedNorm)), 0.015, 0.450);
+        double invDurationTicks = 1.0 / (_frequency * durationSec);
         double easePower = 1.8 + (2.0 * speedNorm);
 
         lock (_lock)
@@ -106,13 +113,17 @@ public sealed class SmoothScrollWorker : IDisposable
             {
                 carriedRemainder = _impulses[slot].TotalDelta - _impulses[slot].EmittedSoFar;
             }
+            else
+            {
+                _activeImpulseCount++;
+            }
             _impulses[slot] = new GlideImpulse
             {
                 Active = true,
-                TotalDelta = targetDelta + carriedRemainder,
+                TotalDelta = clampedTargetDelta + carriedRemainder,
                 EmittedSoFar = 0.0,
                 StartTicks = now,
-                DurationSeconds = durationSec,
+                InvDurationTicks = invDurationTicks,
                 EasePower = easePower
             };
 
@@ -132,8 +143,12 @@ public sealed class SmoothScrollWorker : IDisposable
 
     private void ClearImpulsesLocked()
     {
-        for (int i = 0; i < _impulses.Length; i++)
-            _impulses[i].Active = false;
+        if (_activeImpulseCount > 0)
+        {
+            for (int i = 0; i < _impulses.Length; i++)
+                _impulses[i].Active = false;
+            _activeImpulseCount = 0;
+        }
         _glideRemainder = 0;
         _currentDirection = 0;
     }
@@ -179,10 +194,12 @@ public sealed class SmoothScrollWorker : IDisposable
                         {
                             _injectWheelDelta(emitDelta);
                         }
+#pragma warning disable CA1031 // Worker loop must stay alive if a caller-supplied injection callback throws
                         catch
                         {
                             // Keep worker thread alive even if an injection delegate fails
                         }
+#pragma warning restore CA1031
                     }
 
                     if (!anyActive)
@@ -192,10 +209,9 @@ public sealed class SmoothScrollWorker : IDisposable
                     {
                         try
                         {
-                            NativeMethods.timeBeginPeriod(1);
-                            timerBoosted = true;
+                            timerBoosted = NativeMethods.timeBeginPeriod(1) == NativeMethods.TIMERR_NOERROR;
                         }
-                        catch
+                        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
                         {
                             // Ignore if unavailable in test/restricted context
                         }
@@ -208,7 +224,14 @@ public sealed class SmoothScrollWorker : IDisposable
             {
                 if (timerBoosted)
                 {
-                    try { NativeMethods.timeEndPeriod(1); } catch { }
+                    try
+                    {
+                        _ = NativeMethods.timeEndPeriod(1);
+                    }
+                    catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+                    {
+                        // Ignore if unavailable in test/restricted context
+                    }
                 }
             }
         }
@@ -231,32 +254,47 @@ public sealed class SmoothScrollWorker : IDisposable
                 return directEmit;
             }
 
-            for (int i = 0; i < _impulses.Length; i++)
+            if (_activeImpulseCount == 0)
+            {
+                _glideRemainder = 0;
+                _currentDirection = 0;
+                return 0;
+            }
+
+            int activeToVisit = _activeImpulseCount;
+            int visited = 0;
+            for (int i = 0; i < _impulses.Length && visited < activeToVisit; i++)
             {
                 ref var imp = ref _impulses[i];
                 if (!imp.Active) continue;
+                visited++;
 
-                double elapsed = (now - imp.StartTicks) / (double)_frequency;
-                double u = Math.Clamp(elapsed / imp.DurationSeconds, 0.0, 1.0);
+                double u = Math.Clamp((now - imp.StartTicks) * imp.InvDurationTicks, 0.0, 1.0);
 
                 // Speed-scaled ease-out: snappy settle at low speed, punchier launch + coast at high speed
-                double easePower = imp.EasePower > 0.0 ? imp.EasePower : 3.0;
-                double inv = 1.0 - u;
-                double eased = 1.0 - Math.Pow(inv, easePower);
+                double eased;
+                if (u >= 1.0)
+                {
+                    eased = 1.0;
+                    imp.Active = false;
+                    _activeImpulseCount--;
+                }
+                else
+                {
+                    double easePower = imp.EasePower > 0.0 ? imp.EasePower : 3.0;
+                    eased = 1.0 - Math.Pow(1.0 - u, easePower);
+                    anyActive = true;
+                }
+
                 double desired = imp.TotalDelta * eased;
                 double delta = desired - imp.EmittedSoFar;
 
                 imp.EmittedSoFar = desired;
                 stepTotal += delta;
-
-                if (u >= 1.0)
-                    imp.Active = false;
-                else
-                    anyActive = true;
             }
 
             _glideRemainder += stepTotal;
-            int emit = (int)Math.Truncate(_glideRemainder);
+            int emit = (int)Math.Clamp(Math.Truncate(_glideRemainder), int.MinValue, int.MaxValue);
             _glideRemainder -= emit;
 
             if (!anyActive)
@@ -264,9 +302,10 @@ public sealed class SmoothScrollWorker : IDisposable
                 // Flush remaining >= 0.5 delta cleanly at end of glide
                 if (Math.Abs(_glideRemainder) >= 0.5)
                 {
-                    int tail = (int)Math.Round(_glideRemainder);
-                    emit += tail;
-                    _glideRemainder -= tail;
+                    long roundedTail = (long)Math.Clamp(Math.Round(_glideRemainder), int.MinValue, int.MaxValue);
+                    int totalEmit = (int)Math.Clamp((long)emit + roundedTail, int.MinValue, int.MaxValue);
+                    _glideRemainder -= (totalEmit - emit);
+                    emit = totalEmit;
                 }
                 _glideRemainder = 0;
                 _currentDirection = 0;
@@ -298,7 +337,9 @@ public sealed class SmoothScrollWorker : IDisposable
                 }
             };
 
-            NativeMethods.SendInput(1, &input, sizeof(NativeMethods.INPUT));
+            uint sent = NativeMethods.SendInput(1, &input, sizeof(NativeMethods.INPUT));
+            if (sent == 0)
+                break;
         }
     }
 

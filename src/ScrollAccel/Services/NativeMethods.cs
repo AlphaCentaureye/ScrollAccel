@@ -23,6 +23,7 @@ internal static unsafe partial class NativeMethods
     public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
     public const uint TOKEN_QUERY = 0x0008;
     public const uint TokenIntegrityLevel = 25;
+    public const uint TokenUIAccess = 26;
     public const uint SECURITY_MANDATORY_MEDIUM_RID = 0x00002000;
 
     public const uint LLMHF_INJECTED = 0x00000001;
@@ -34,7 +35,6 @@ internal static unsafe partial class NativeMethods
     public const uint RIM_TYPEMOUSE = 0;
     public const uint RIM_TYPEHID = 2;
 
-    public const uint RID_INPUT = 0x10000003;
     public const uint RID_HEADER = 0x10000005;
     public const uint RIDI_DEVICENAME = 0x20000007;
     public const uint RIDI_DEVICEINFO = 0x2000000b;
@@ -48,6 +48,7 @@ internal static unsafe partial class NativeMethods
     public const ushort HID_USAGE_DIGITIZER_TOUCH_PAD = 0x05;
 
     public const uint SPI_GETWHEELSCROLLLINES = 0x0068;
+    public const int WM_DPICHANGED = 0x02E0;
     public const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
     public const int DWMWA_BORDER_COLOR = 34;
     public const int DWMWCP_DONOTROUND = 1;
@@ -63,6 +64,11 @@ internal static unsafe partial class NativeMethods
     public const uint NIF_TIP = 0x00000004;
 
     public const uint MONITOR_DEFAULTTONEAREST = 0x00000002;
+    public const uint SWP_NOSIZE = 0x0001;
+    public const uint SWP_NOZORDER = 0x0004;
+    public const uint SWP_NOACTIVATE = 0x0010;
+    public const int MDT_EFFECTIVE_DPI = 0;
+    public const uint TIMERR_NOERROR = 0;
 
     public const int SM_CXSMICON = 49;
     public const int SM_CYSMICON = 50;
@@ -70,7 +76,7 @@ internal static unsafe partial class NativeMethods
     public static readonly IntPtr HWND_MESSAGE = new(-3);
 
     // Unique tag written to dwExtraInfo on our SendInput calls to skip re-interception.
-    public static readonly UIntPtr InjectedEventTag = unchecked((UIntPtr)0x5343_524C_4143_4331UL);
+    public static readonly UIntPtr InjectedEventTag = new(0x5343_524C_4143_4331UL);
 
     [StructLayout(LayoutKind.Sequential)]
     public struct POINT
@@ -281,6 +287,15 @@ internal static unsafe partial class NativeMethods
     [DllImport("user32.dll", SetLastError = true)]
     public static extern int GetSystemMetrics(int nIndex);
 
+    [DllImport("user32.dll")]
+    public static extern int GetSystemMetricsForDpi(int nIndex, uint dpi);
+
+    [DllImport("user32.dll")]
+    public static extern uint GetDpiForWindow(IntPtr hwnd);
+
+    [DllImport("shcore.dll")]
+    public static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
+
     [DllImport("user32.dll", SetLastError = true)]
     public static extern IntPtr CreateIconFromResourceEx(byte* pbIconBits, uint cbIconBits, [MarshalAs(UnmanagedType.Bool)] bool fIcon, uint dwVersion, int cxDesired, int cyDesired, uint uFlags);
 
@@ -362,6 +377,17 @@ internal static unsafe partial class NativeMethods
 
     [DllImport("user32.dll")]
     public static extern IntPtr WindowFromPoint(POINT point);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
 
     [DllImport("user32.dll")]
     public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);

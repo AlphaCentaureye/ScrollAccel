@@ -1,3 +1,4 @@
+using System.Collections.ObjectModel;
 using System.IO;
 using System.Windows;
 using System.Windows.Media;
@@ -8,7 +9,7 @@ namespace ScrollAccel.Services;
 
 internal static unsafe class AppIconHelper
 {
-    private const string AppIconPackUri = "pack://application:,,,/Assets/app.ico";
+    private const string AppIconPackUri = "pack://application:,,,/ScrollAccel;component/Assets/app.ico";
 
     private static readonly object CacheLock = new();
     private static byte[]? _cachedAppIconBytes;
@@ -29,7 +30,7 @@ internal static unsafe class AppIconHelper
         if (icoBytes is null)
             return null;
 
-        BitmapSource? decoded = DecodeBestBitmapFrame(icoBytes, targetSize: 32);
+        BitmapSource? decoded = DecodeBestBitmapFrame(icoBytes, targetSize: 48);
         if (decoded is null)
             return null;
 
@@ -44,10 +45,14 @@ internal static unsafe class AppIconHelper
         }
     }
 
-    public static IntPtr CreateSmallTrayIcon(bool enabled)
+    public static IntPtr CreateSmallTrayIcon(bool enabled, uint dpi = 0)
     {
-        int cx = NativeMethods.GetSystemMetrics(NativeMethods.SM_CXSMICON);
-        int cy = NativeMethods.GetSystemMetrics(NativeMethods.SM_CYSMICON);
+        int cx = dpi > 0
+            ? NativeMethods.GetSystemMetricsForDpi(NativeMethods.SM_CXSMICON, dpi)
+            : NativeMethods.GetSystemMetrics(NativeMethods.SM_CXSMICON);
+        int cy = dpi > 0
+            ? NativeMethods.GetSystemMetricsForDpi(NativeMethods.SM_CYSMICON, dpi)
+            : NativeMethods.GetSystemMetrics(NativeMethods.SM_CYSMICON);
         if (cx <= 0) cx = 16;
         if (cy <= 0) cy = 16;
 
@@ -77,11 +82,11 @@ internal static unsafe class AppIconHelper
         out IntPtr hIcon)
     {
         hIcon = IntPtr.Zero;
-        if (!TrySelectBestIcoEntry(icoBytes, targetCx, out uint imgOffset, out uint imgSize))
-            return false;
-
         if (!grayscale)
-            return CreateIconFromImageBytes(icoBytes.AsSpan((int)imgOffset, (int)imgSize), targetCx, targetCy, out hIcon);
+        {
+            return TrySelectBestIcoEntry(icoBytes, targetCx, out uint imgOffset, out uint imgSize) &&
+                   CreateIconFromImageBytes(icoBytes.AsSpan((int)imgOffset, (int)imgSize), targetCx, targetCy, out hIcon);
+        }
 
         try
         {
@@ -89,16 +94,18 @@ internal static unsafe class AppIconHelper
             if (decoded is null)
                 return false;
 
-            BitmapSource grayFrame = ToGrayscale(EnsureFrozenBgra32(decoded));
+            BitmapSource grayFrame = ToGrayscale(decoded);
             var encoder = new PngBitmapEncoder();
             encoder.Frames.Add(BitmapFrame.Create(grayFrame));
 
             using var outStream = new MemoryStream();
             encoder.Save(outStream);
-            byte[] pngBytes = outStream.ToArray();
-            return CreateIconFromImageBytes(pngBytes, targetCx, targetCy, out hIcon);
+            ReadOnlySpan<byte> pngSpan = outStream.TryGetBuffer(out ArraySegment<byte> buffer)
+                ? buffer.AsSpan()
+                : outStream.ToArray();
+            return CreateIconFromImageBytes(pngSpan, targetCx, targetCy, out hIcon);
         }
-        catch
+        catch (Exception ex) when (ex is IOException or NotSupportedException or InvalidOperationException or ArgumentException)
         {
             return false;
         }
@@ -109,6 +116,9 @@ internal static unsafe class AppIconHelper
         BitmapSource bgra = EnsureFrozenBgra32(source);
         int width = bgra.PixelWidth;
         int height = bgra.PixelHeight;
+        if (width <= 0 || height <= 0)
+            throw new ArgumentException("Bitmap must have positive dimensions.", nameof(source));
+
         int stride = checked(width * 4);
         byte[] pixels = new byte[checked(stride * height)];
         bgra.CopyPixels(pixels, stride, 0);
@@ -149,7 +159,7 @@ internal static unsafe class AppIconHelper
         return formatted;
     }
 
-    private static BitmapSource? DecodeBestBitmapFrame(byte[] icoBytes, int targetSize)
+    private static BitmapFrame? DecodeBestBitmapFrame(byte[] icoBytes, int targetSize)
     {
         try
         {
@@ -166,7 +176,7 @@ internal static unsafe class AppIconHelper
             var icoDecoder = BitmapDecoder.Create(fullStream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
             return SelectClosestFrame(icoDecoder.Frames, targetSize);
         }
-        catch
+        catch (Exception ex) when (ex is IOException or NotSupportedException or InvalidOperationException or ArgumentException or FileFormatException)
         {
             return null;
         }
@@ -177,7 +187,7 @@ internal static unsafe class AppIconHelper
         data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47 &&
         data[4] == 0x0D && data[5] == 0x0A && data[6] == 0x1A && data[7] == 0x0A;
 
-    private static BitmapSource? SelectClosestFrame(IReadOnlyList<BitmapFrame> frames, int targetSize)
+    private static BitmapFrame? SelectClosestFrame(ReadOnlyCollection<BitmapFrame> frames, int targetSize)
     {
         BitmapFrame? best = null;
         int bestScore = int.MaxValue;
@@ -276,7 +286,7 @@ internal static unsafe class AppIconHelper
                 return _cachedAppIconBytes;
             }
         }
-        catch
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or UriFormatException or ArgumentException)
         {
             return null;
         }

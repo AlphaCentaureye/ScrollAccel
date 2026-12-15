@@ -17,20 +17,28 @@ public partial class MainWindow : Window
 
     private readonly AppSettings _appliedSettings;
     private readonly Action<AppSettings> _applyCallback;
+    private readonly Action _applyPendingInputStatusAction;
+    private readonly object _inputObservationLock = new();
     private bool _isLoading;
     private bool _closingWithApply;
     private volatile bool _isClosed;
-    private string? _pendingInputStatus;
-    private int _inputStatusUpdateQueued;
+    private ScrollInputObservation _pendingInputObservation;
+    private bool _inputStatusUpdateQueued;
     private double _cachedTryItLineHeight;
     private double _tryItVirtualOffset;
     private double? _tryItLastSetOffset;
     private int _tryItScrollDirection;
+    private TestInputMode _selectedTestInputMode;
+    private AppThemeMode _selectedThemeMode;
 
     public MainWindow(AppSettings currentSettings, Action<AppSettings> applyCallback)
     {
+        ArgumentNullException.ThrowIfNull(currentSettings);
+        ArgumentNullException.ThrowIfNull(applyCallback);
+
         _appliedSettings = currentSettings.Clone();
         _applyCallback = applyCallback;
+        _applyPendingInputStatusAction = ApplyPendingInputStatus;
 
         InitializeComponent();
         PopulateTryItLines();
@@ -60,37 +68,103 @@ public partial class MainWindow : Window
         if (hwnd != IntPtr.Zero)
         {
             int cornerPref = NativeMethods.DWMWCP_ROUNDSMALL;
-            NativeMethods.DwmSetWindowAttribute(
-                hwnd,
-                NativeMethods.DWMWA_WINDOW_CORNER_PREFERENCE,
-                ref cornerPref,
-                sizeof(int));
+            if (NativeMethods.DwmSetWindowAttribute(
+                    hwnd,
+                    NativeMethods.DWMWA_WINDOW_CORNER_PREFERENCE,
+                    ref cornerPref,
+                    sizeof(int)) < 0)
+            {
+                // Best-effort Windows 11 DWM corner preference
+            }
+
+            CenterOnCursorMonitorWorkArea(hwnd);
         }
+    }
+
+    private void CenterOnCursorMonitorWorkArea(IntPtr hwnd)
+    {
+        if (!NativeMethods.GetCursorPos(out var cursorPx))
+            return;
+
+        IntPtr hMonitor = NativeMethods.MonitorFromPoint(cursorPx, NativeMethods.MONITOR_DEFAULTTONEAREST);
+        var mi = new NativeMethods.MONITORINFO
+        {
+            CbSize = (uint)System.Runtime.InteropServices.Marshal.SizeOf<NativeMethods.MONITORINFO>()
+        };
+        if (hMonitor == IntPtr.Zero || !NativeMethods.GetMonitorInfoW(hMonitor, ref mi))
+            return;
+
+        double scale = 1.0;
+        if (NativeMethods.GetDpiForMonitor(hMonitor, NativeMethods.MDT_EFFECTIVE_DPI, out uint dpiX, out _) == 0 && dpiX > 0)
+            scale = dpiX / 96.0;
+
+        double widthDip = ActualWidth > 0 ? ActualWidth : (double.IsFinite(Width) ? Width : 620.0);
+        double heightDip = ActualHeight > 0 ? ActualHeight : DesiredSize.Height;
+        if (heightDip <= 0)
+        {
+            Measure(new Size(widthDip, double.PositiveInfinity));
+            heightDip = DesiredSize.Height > 0 ? DesiredSize.Height : 640.0;
+        }
+
+        int widthPx = (int)Math.Ceiling(widthDip * scale);
+        int heightPx = (int)Math.Ceiling(heightDip * scale);
+        int workW = mi.RcWork.Right - mi.RcWork.Left;
+        int workH = mi.RcWork.Bottom - mi.RcWork.Top;
+
+        int leftPx = mi.RcWork.Left + Math.Max(0, (workW - widthPx) / 2);
+        int topPx = mi.RcWork.Top + Math.Max(0, (workH - heightPx) / 2);
+
+        _ = NativeMethods.SetWindowPos(
+            hwnd,
+            IntPtr.Zero,
+            leftPx,
+            topPx,
+            0,
+            0,
+            NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOZORDER | NativeMethods.SWP_NOACTIVATE);
     }
 
     public void SyncAppliedSettings(AppSettings updated)
     {
+        ArgumentNullException.ThrowIfNull(updated);
+
         updated.CopyTo(_appliedSettings);
         LoadIntoControls(_appliedSettings);
-        UpdateTitleBarIcon(_appliedSettings.Enabled);
     }
 
-    public void UpdateLastInput(string status)
+    public void UpdateLastInput(ScrollInputObservation observation)
     {
         if (_isClosed || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
             return;
 
-        Volatile.Write(ref _pendingInputStatus, status);
-        if (Interlocked.CompareExchange(ref _inputStatusUpdateQueued, 1, 0) != 0)
+        lock (_inputObservationLock)
+        {
+            _pendingInputObservation = observation;
+            if (_inputStatusUpdateQueued)
+                return;
+            _inputStatusUpdateQueued = true;
+        }
+
+        Dispatcher.BeginInvoke(DispatcherPriority.Background, _applyPendingInputStatusAction);
+    }
+
+    private void ApplyPendingInputStatus()
+    {
+        ScrollInputObservation observation;
+        lock (_inputObservationLock)
+        {
+            _inputStatusUpdateQueued = false;
+            observation = _pendingInputObservation;
+        }
+
+        if (_isClosed)
             return;
 
-        Dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
-        {
-            Volatile.Write(ref _inputStatusUpdateQueued, 0);
-            string? latest = Interlocked.Exchange(ref _pendingInputStatus, null);
-            if (!_isClosed && latest is not null)
-                LastInputText.Text = $"Last input: {latest}";
-        });
+        LastInputText.Text = observation.IsIgnored
+            ? string.Create(CultureInfo.InvariantCulture, $"Last input: Trackpad (ignored, {observation.LinesScrolled:0.0} lines)")
+            : observation.IsTrackpad
+                ? string.Create(CultureInfo.InvariantCulture, $"Last input: Trackpad ({observation.Multiplier:0.0}x, {observation.LinesScrolled:0.0} lines)")
+                : string.Create(CultureInfo.InvariantCulture, $"Last input: External mouse ({observation.Multiplier:0.0}x, {observation.LinesScrolled:0.0} lines)");
     }
 
     private void UpdateTitleBarIcon(bool enabled)
@@ -123,7 +197,7 @@ public partial class MainWindow : Window
         for (int i = 1; i <= TryItLineCount; i++)
         {
             if (i > 1) sb.AppendLine();
-            sb.Append($"Line {i} - the quick brown fox jumps over the lazy dog");
+            sb.Append(CultureInfo.InvariantCulture, $"Line {i} - the quick brown fox jumps over the lazy dog");
         }
         return sb.ToString();
     }
@@ -210,11 +284,13 @@ public partial class MainWindow : Window
 
             IgnoreTrackpadsCheckBox.IsChecked = settings.IgnoreTrackpads;
             SelectComboByTag(TestInputComboBox, settings.TestInputMode.ToString());
+            _selectedTestInputMode = settings.TestInputMode;
 
             EnabledCheckBox.IsChecked = settings.Enabled;
             LaunchAtStartupCheckBox.IsChecked = settings.LaunchAtStartup;
             HideTrayOverflowCheckBox.IsChecked = settings.HideIconInTrayOverflow;
             SelectComboByTag(ThemeComboBox, settings.Theme.ToString());
+            _selectedThemeMode = settings.Theme;
 
             UpdateReadoutLabels();
             UpdateDirtyState();
@@ -303,15 +379,23 @@ public partial class MainWindow : Window
             SpeedThresholdValueText.Text = string.Create(CultureInfo.InvariantCulture, $"{(int)Math.Round(SpeedThresholdSlider.Value)} clicks/s");
         else if (ReferenceEquals(sender, GlideDurationSlider))
             GlideDurationValueText.Text = string.Create(CultureInfo.InvariantCulture, $"{(int)Math.Round(GlideDurationSlider.Value)} ms");
+        else if (ReferenceEquals(sender, TestInputComboBox))
+            _selectedTestInputMode = ReadSelectedTestInputMode();
     }
 
     private bool HasUnappliedChanges()
     {
-        double lines = Math.Round(Math.Clamp(LinesPerTickSlider.Value, 1.0, 10.0), 1);
-        double curve = Math.Round(Math.Clamp(AccelCurveSlider.Value, 1.00, 5.00), 2);
-        double maxAccel = Math.Round(Math.Clamp(MaxAccelSlider.Value, 1.0, 12.0), 1);
-        int threshold = Math.Clamp((int)Math.Round(SpeedThresholdSlider.Value), 0, 12);
-        int glideMs = Math.Clamp((int)Math.Round(GlideDurationSlider.Value), 0, 300);
+        double linesVal = LinesPerTickSlider.Value;
+        double curveVal = AccelCurveSlider.Value;
+        double maxAccelVal = MaxAccelSlider.Value;
+        double threshVal = SpeedThresholdSlider.Value;
+        double glideVal = GlideDurationSlider.Value;
+
+        double lines = double.IsFinite(linesVal) ? Math.Round(Math.Clamp(linesVal, 1.0, 10.0), 1) : 1.0;
+        double curve = double.IsFinite(curveVal) ? Math.Round(Math.Clamp(curveVal, 1.00, 5.00), 2) : 2.10;
+        double maxAccel = double.IsFinite(maxAccelVal) ? Math.Round(Math.Clamp(maxAccelVal, 1.0, 12.0), 1) : 6.0;
+        int threshold = double.IsFinite(threshVal) ? Math.Clamp((int)Math.Round(threshVal), 0, 12) : 3;
+        int glideMs = double.IsFinite(glideVal) ? Math.Clamp((int)Math.Round(glideVal), 0, 300) : 200;
 
         return Math.Abs(lines - _appliedSettings.LinesPerWheelTick) >= 0.001
             || Math.Abs(curve - _appliedSettings.AccelerationCurve) >= 0.001
@@ -320,11 +404,11 @@ public partial class MainWindow : Window
             || (SmoothMomentumCheckBox.IsChecked == true) != _appliedSettings.EnableSmoothMomentum
             || glideMs != _appliedSettings.GlideDurationMs
             || (IgnoreTrackpadsCheckBox.IsChecked == true) != _appliedSettings.IgnoreTrackpads
-            || ReadSelectedTestInputMode() != _appliedSettings.TestInputMode
+            || _selectedTestInputMode != _appliedSettings.TestInputMode
             || (EnabledCheckBox.IsChecked == true) != _appliedSettings.Enabled
             || (LaunchAtStartupCheckBox.IsChecked == true) != _appliedSettings.LaunchAtStartup
             || (HideTrayOverflowCheckBox.IsChecked == true) != _appliedSettings.HideIconInTrayOverflow
-            || ReadSelectedThemeMode() != _appliedSettings.Theme;
+            || _selectedThemeMode != _appliedSettings.Theme;
     }
 
     private void UpdateDirtyState()
@@ -347,6 +431,7 @@ public partial class MainWindow : Window
         if (ThemeComboBox.SelectedItem is ComboBoxItem item &&
             Enum.TryParse<AppThemeMode>(item.Tag as string, out var previewTheme))
         {
+            _selectedThemeMode = previewTheme;
             ThemeManager.ApplyWpfTheme(previewTheme);
         }
 
@@ -392,14 +477,11 @@ public partial class MainWindow : Window
 
     private void OnCancelClicked(object sender, RoutedEventArgs e)
     {
-        // Revert any live previewed theme back to applied theme
-        ThemeManager.ApplyWpfTheme(_appliedSettings.Theme);
         Close();
     }
 
     private void OnCloseClicked(object sender, RoutedEventArgs e)
     {
-        ThemeManager.ApplyWpfTheme(_appliedSettings.Theme);
         Close();
     }
 }

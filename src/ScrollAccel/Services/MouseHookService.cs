@@ -1,13 +1,18 @@
 using System.Diagnostics;
-using System.Globalization;
 using System.Runtime.InteropServices;
 using ScrollAccel.Models;
 
 namespace ScrollAccel.Services;
 
+public readonly record struct ScrollInputObservation(
+    bool IsTrackpad,
+    bool IsIgnored,
+    double Multiplier,
+    double LinesScrolled);
+
 public sealed unsafe class MouseHookService : IDisposable
 {
-    private const int ErrorAccessDenied = 5;
+    private const int ErrorInvalidParameter = 87;
     private const long TargetAccessCacheMs = 500;
     private const long PidAccessCacheMs = 2000;
     private const int PidCacheCapacity = 8;
@@ -27,8 +32,13 @@ public sealed unsafe class MouseHookService : IDisposable
     private readonly Thread _hookThread;
     private readonly PidAccessCacheEntry[] _pidAccessCache = new PidAccessCacheEntry[PidCacheCapacity];
     private readonly long _frequency = Stopwatch.Frequency;
+    private readonly long _targetAccessCacheTicks = Stopwatch.Frequency * TargetAccessCacheMs / 1000;
+    private readonly long _pidAccessCacheTicks = Stopwatch.Frequency * PidAccessCacheMs / 1000;
     private readonly uint _currentPid = (uint)Environment.ProcessId;
     private readonly uint _currentIntegrityRid;
+    private readonly bool _currentHasUiAccess;
+    private readonly object _observationLock = new();
+    private readonly WaitCallback _dispatchObservationCallback;
 
     private IntPtr _hookHandle;
     private uint _hookThreadId;
@@ -40,24 +50,40 @@ public sealed unsafe class MouseHookService : IDisposable
     private IntPtr _cachedTargetHwnd;
     private long _cachedTargetTicks;
     private bool _cachedTargetAccessible = true;
+    private IntPtr _cachedForegroundHwnd;
+    private long _cachedForegroundTicks;
+    private bool _cachedForegroundAccessible = true;
+    private ScrollInputObservation _pendingObservation;
+    private bool _observationDispatchQueued;
     private int _disposedFlag;
 
     private bool IsDisposed => Volatile.Read(ref _disposedFlag) != 0;
 
     public bool IsHookActive => Volatile.Read(ref _hookHandle) != IntPtr.Zero;
 
-    public event Action<string>? InputObserved;
+    public event Action<ScrollInputObservation>? InputObserved;
 
     public MouseHookService(AppSettings initialSettings, DeviceClassifier deviceClassifier)
     {
-        _settings = initialSettings.Clone();
+        ArgumentNullException.ThrowIfNull(initialSettings);
+        ArgumentNullException.ThrowIfNull(deviceClassifier);
+
+        _settings = CloneAndNormalize(initialSettings);
         _desiredEnabled = _settings.Enabled ? 1 : 0;
         _deviceClassifier = deviceClassifier;
         _deviceClassifier.SetActive(_settings.Enabled);
         _hookProc = HookCallback;
-        _currentIntegrityRid = TryGetProcessIntegrityRid(NativeMethods.GetCurrentProcess(), out uint selfRid, out _)
-            ? selfRid
-            : NativeMethods.SECURITY_MANDATORY_MEDIUM_RID;
+        _dispatchObservationCallback = DispatchPendingObservation;
+        if (TryGetProcessSecurityInfo(NativeMethods.GetCurrentProcess(), out uint selfRid, out bool selfUiAccess))
+        {
+            _currentIntegrityRid = selfRid;
+            _currentHasUiAccess = selfUiAccess;
+        }
+        else
+        {
+            _currentIntegrityRid = NativeMethods.SECURITY_MANDATORY_MEDIUM_RID;
+            _currentHasUiAccess = false;
+        }
 
         RefreshSystemWheelScrollLines();
 
@@ -73,27 +99,43 @@ public sealed unsafe class MouseHookService : IDisposable
 
     public void UpdateSettings(AppSettings newSettings)
     {
-        bool wasEnabled = Volatile.Read(ref _desiredEnabled) != 0;
-        Volatile.Write(ref _settings, newSettings.Clone());
-        Volatile.Write(ref _desiredEnabled, newSettings.Enabled ? 1 : 0);
-        _deviceClassifier.SetActive(newSettings.Enabled);
+        ArgumentNullException.ThrowIfNull(newSettings);
 
-        if (!newSettings.Enabled)
+        if (IsDisposed)
+            return;
+
+        AppSettings normalized = CloneAndNormalize(newSettings);
+        int targetEnabled = normalized.Enabled ? 1 : 0;
+        Volatile.Write(ref _settings, normalized);
+        bool wasEnabled = Interlocked.Exchange(ref _desiredEnabled, targetEnabled) != 0;
+        _deviceClassifier.SetActive(normalized.Enabled);
+
+        if (!normalized.Enabled)
         {
             Volatile.Write(ref _engineResetPending, 1);
             _smoothWorker.CancelPending();
         }
-        else if (!wasEnabled)
+        else
         {
-            Volatile.Write(ref _engineResetPending, 1);
+            if (!wasEnabled)
+                Volatile.Write(ref _engineResetPending, 1);
+            if (!normalized.EnableSmoothMomentum || normalized.GlideDurationMs <= 0)
+                _smoothWorker.CancelPending();
         }
 
-        if (wasEnabled != newSettings.Enabled)
+        if (wasEnabled != normalized.Enabled && !IsDisposed)
         {
             uint threadId = Volatile.Read(ref _hookThreadId);
             if (threadId != 0)
                 NativeMethods.PostThreadMessageW(threadId, NativeMethods.WM_APP_SYNC_STATE, IntPtr.Zero, IntPtr.Zero);
         }
+    }
+
+    private static AppSettings CloneAndNormalize(AppSettings source)
+    {
+        AppSettings copy = source.Clone();
+        copy.Normalize();
+        return copy;
     }
 
     public void RefreshSystemWheelScrollLines()
@@ -108,11 +150,11 @@ public sealed unsafe class MouseHookService : IDisposable
     {
         try
         {
+            // Ensure a Win32 message queue exists on this thread before publishing _hookThreadId or installing WH_MOUSE_LL
+            NativeMethods.PeekMessageW(out _, IntPtr.Zero, 0, 0, NativeMethods.PM_NOREMOVE);
             Volatile.Write(ref _hookThreadId, NativeMethods.GetCurrentThreadId());
 
-            // Ensure a Win32 message queue exists on this thread before installing WH_MOUSE_LL
-            NativeMethods.PeekMessageW(out _, IntPtr.Zero, 0, 0, NativeMethods.PM_NOREMOVE);
-            if (Volatile.Read(ref _desiredEnabled) != 0)
+            if (!IsDisposed && Volatile.Read(ref _desiredEnabled) != 0)
                 InstallHook();
         }
         finally
@@ -136,6 +178,7 @@ public sealed unsafe class MouseHookService : IDisposable
         }
         finally
         {
+            Volatile.Write(ref _hookThreadId, 0);
             IntPtr handle = Interlocked.Exchange(ref _hookHandle, IntPtr.Zero);
             if (handle != IntPtr.Zero)
                 NativeMethods.UnhookWindowsHookEx(handle);
@@ -162,6 +205,9 @@ public sealed unsafe class MouseHookService : IDisposable
 
     private void InstallHook()
     {
+        if (IsDisposed)
+            return;
+
         IntPtr hMod = NativeMethods.GetModuleHandleW(null);
         IntPtr handle = NativeMethods.SetWindowsHookExW(NativeMethods.WH_MOUSE_LL, _hookProc, hMod, 0);
         if (handle == IntPtr.Zero)
@@ -169,13 +215,24 @@ public sealed unsafe class MouseHookService : IDisposable
             // Retry with IntPtr.Zero module handle as fallback
             handle = NativeMethods.SetWindowsHookExW(NativeMethods.WH_MOUSE_LL, _hookProc, IntPtr.Zero, 0);
         }
+
+        if (IsDisposed)
+        {
+            if (handle != IntPtr.Zero)
+                NativeMethods.UnhookWindowsHookEx(handle);
+            return;
+        }
+
         Volatile.Write(ref _hookHandle, handle);
     }
 
     private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
+        if (nCode < 0 || wParam != NativeMethods.WM_MOUSEWHEEL || IsDisposed)
+            return NativeMethods.CallNextHookEx(Volatile.Read(ref _hookHandle), nCode, wParam, lParam);
+
         IntPtr hookHandle = Volatile.Read(ref _hookHandle);
-        if (IsDisposed || nCode < 0 || wParam != NativeMethods.WM_MOUSEWHEEL)
+        if (lParam == IntPtr.Zero)
             return NativeMethods.CallNextHookEx(hookHandle, nCode, wParam, lParam);
 
         try
@@ -204,6 +261,15 @@ public sealed unsafe class MouseHookService : IDisposable
             if (!CanSendInputToCursorTarget(hookData->Pt, now))
                 return NativeMethods.CallNextHookEx(hookHandle, nCode, wParam, lParam);
 
+            // UIPI also blocks background WM_INPUT (RIDEV_INPUTSINK) while an elevated/UIAccess window holds foreground
+            // focus; pass through in AutoDetect + IgnoreTrackpads mode so trackpad input isn't misclassified as mouse.
+            if (settings.TestInputMode == TestInputMode.AutoDetect &&
+                settings.IgnoreTrackpads &&
+                !CanSendInputToForegroundWindow(now))
+            {
+                return NativeMethods.CallNextHookEx(hookHandle, nCode, wParam, lParam);
+            }
+
             bool isTrackpad = settings.TestInputMode switch
             {
                 TestInputMode.ForceTrackpad => true,
@@ -216,10 +282,14 @@ public sealed unsafe class MouseHookService : IDisposable
 
             if (isTrackpad && settings.IgnoreTrackpads)
             {
-                if (InputObserved is { } ignoredHandler)
+                if (InputObserved is not null)
                 {
                     double rawLines = (Math.Abs((int)wheelDelta) / (double)AccelerationEngine.StandardWheelDelta) * effectiveSysLines;
-                    ignoredHandler(string.Create(CultureInfo.InvariantCulture, $"Trackpad (ignored, {rawLines:0.0} lines)"));
+                    PublishObservation(new ScrollInputObservation(
+                        IsTrackpad: true,
+                        IsIgnored: true,
+                        Multiplier: 1.0,
+                        LinesScrolled: rawLines));
                 }
                 return NativeMethods.CallNextHookEx(hookHandle, nCode, wParam, lParam);
             }
@@ -228,6 +298,8 @@ public sealed unsafe class MouseHookService : IDisposable
                 _accelerationEngine.Reset();
 
             var result = _accelerationEngine.ProcessWheelTick(wheelDelta, now, _frequency, settings, effectiveSysLines);
+            if (!double.IsFinite(result.TargetDelta) || Math.Abs(result.TargetDelta) < 0.001)
+                return NativeMethods.CallNextHookEx(hookHandle, nCode, wParam, lParam);
 
             _smoothWorker.Submit(
                 result.TargetDelta,
@@ -235,36 +307,86 @@ public sealed unsafe class MouseHookService : IDisposable
                 settings.GlideDurationMs,
                 result.SpeedClicksPerSec);
 
-            if (InputObserved is { } observedHandler)
+            if (InputObserved is not null)
             {
-                string label = isTrackpad
-                    ? string.Create(CultureInfo.InvariantCulture, $"Trackpad ({result.Multiplier:0.0}x, {result.LinesScrolled:0.0} lines)")
-                    : string.Create(CultureInfo.InvariantCulture, $"External mouse ({result.Multiplier:0.0}x, {result.LinesScrolled:0.0} lines)");
-                observedHandler(label);
+                PublishObservation(new ScrollInputObservation(
+                    IsTrackpad: isTrackpad,
+                    IsIgnored: false,
+                    Multiplier: result.Multiplier,
+                    LinesScrolled: result.LinesScrolled));
             }
 
             // Consume raw wheel event; SmoothScrollWorker emits accelerated delta(s)
             return (IntPtr)1;
         }
+#pragma warning disable CA1031 // Low-level mouse hook callback must never unwind managed exceptions across Win32 boundaries
         catch
         {
             return NativeMethods.CallNextHookEx(hookHandle, nCode, wParam, lParam);
         }
+#pragma warning restore CA1031
+    }
+
+    private void PublishObservation(ScrollInputObservation observation)
+    {
+        if (IsDisposed)
+            return;
+
+        lock (_observationLock)
+        {
+            _pendingObservation = observation;
+            if (_observationDispatchQueued)
+                return;
+            _observationDispatchQueued = true;
+        }
+
+        ThreadPool.QueueUserWorkItem(_dispatchObservationCallback, this);
+    }
+
+    private void DispatchPendingObservation(object? state)
+    {
+        ScrollInputObservation observation;
+        lock (_observationLock)
+        {
+            _observationDispatchQueued = false;
+            observation = _pendingObservation;
+        }
+
+        if (!IsDisposed)
+            InputObserved?.Invoke(observation);
     }
 
     private bool CanSendInputToCursorTarget(NativeMethods.POINT pt, long now)
     {
         IntPtr hwnd = NativeMethods.WindowFromPoint(pt);
+        return IsWindowAccessible(hwnd, now, ref _cachedTargetHwnd, ref _cachedTargetTicks, ref _cachedTargetAccessible);
+    }
+
+    private bool CanSendInputToForegroundWindow(long now)
+    {
+        IntPtr hwnd = NativeMethods.GetForegroundWindow();
+        return IsWindowAccessible(hwnd, now, ref _cachedForegroundHwnd, ref _cachedForegroundTicks, ref _cachedForegroundAccessible);
+    }
+
+    private bool IsWindowAccessible(
+        IntPtr hwnd,
+        long now,
+        ref IntPtr cachedHwnd,
+        ref long cachedTicks,
+        ref bool cachedAccessible)
+    {
         if (hwnd == IntPtr.Zero)
             return true;
 
-        if (hwnd == _cachedTargetHwnd &&
-            (now - _cachedTargetTicks) * 1000.0 / _frequency < TargetAccessCacheMs)
+        if (hwnd == cachedHwnd &&
+            (now - cachedTicks) < _targetAccessCacheTicks)
         {
-            return _cachedTargetAccessible;
+            return cachedAccessible;
         }
 
-        NativeMethods.GetWindowThreadProcessId(hwnd, out uint targetPid);
+        if (NativeMethods.GetWindowThreadProcessId(hwnd, out uint targetPid) == 0)
+            targetPid = 0;
+
         bool accessible;
         if (targetPid == 0 || targetPid == _currentPid)
         {
@@ -276,9 +398,9 @@ public sealed unsafe class MouseHookService : IDisposable
             StorePidAccessCache(targetPid, now, accessible);
         }
 
-        _cachedTargetHwnd = hwnd;
-        _cachedTargetTicks = now;
-        _cachedTargetAccessible = accessible;
+        cachedHwnd = hwnd;
+        cachedTicks = now;
+        cachedAccessible = accessible;
         return accessible;
     }
 
@@ -288,7 +410,7 @@ public sealed unsafe class MouseHookService : IDisposable
         {
             ref readonly var entry = ref _pidAccessCache[i];
             if (entry.Pid == targetPid &&
-                (now - entry.Ticks) * 1000.0 / _frequency < PidAccessCacheMs)
+                (now - entry.Ticks) < _pidAccessCacheTicks)
             {
                 accessible = entry.Accessible;
                 return true;
@@ -301,18 +423,28 @@ public sealed unsafe class MouseHookService : IDisposable
 
     private void StorePidAccessCache(uint targetPid, long now, bool accessible)
     {
+        int reusableSlot = -1;
         for (int i = 0; i < _pidAccessCache.Length; i++)
         {
-            if (_pidAccessCache[i].Pid == targetPid)
+            ref var entry = ref _pidAccessCache[i];
+            if (entry.Pid == targetPid)
             {
-                _pidAccessCache[i].Ticks = now;
-                _pidAccessCache[i].Accessible = accessible;
+                entry.Ticks = now;
+                entry.Accessible = accessible;
                 return;
+            }
+
+            if (reusableSlot < 0 &&
+                (entry.Pid == 0 || (now - entry.Ticks) >= _pidAccessCacheTicks))
+            {
+                reusableSlot = i;
             }
         }
 
-        int slot = _pidCacheNextIndex;
-        _pidCacheNextIndex = (slot + 1) % _pidAccessCache.Length;
+        int slot = reusableSlot >= 0 ? reusableSlot : _pidCacheNextIndex;
+        if (reusableSlot < 0)
+            _pidCacheNextIndex = (slot + 1) % _pidAccessCache.Length;
+
         _pidAccessCache[slot] = new PidAccessCacheEntry
         {
             Pid = targetPid,
@@ -325,14 +457,29 @@ public sealed unsafe class MouseHookService : IDisposable
     {
         IntPtr hProc = NativeMethods.OpenProcess(NativeMethods.PROCESS_QUERY_LIMITED_INFORMATION, false, targetPid);
         if (hProc == IntPtr.Zero)
-            return Marshal.GetLastWin32Error() != ErrorAccessDenied;
+        {
+            int openError = Marshal.GetLastWin32Error();
+            return EvaluateProcessAccess(
+                _currentIntegrityRid,
+                _currentHasUiAccess,
+                openProcessSucceeded: false,
+                openError,
+                tokenQuerySucceeded: false,
+                targetIntegrityRid: 0,
+                targetHasUiAccess: false);
+        }
 
         try
         {
-            if (TryGetProcessIntegrityRid(hProc, out uint targetRid, out int win32Error))
-                return targetRid <= _currentIntegrityRid;
-
-            return win32Error != ErrorAccessDenied;
+            bool tokenOk = TryGetProcessSecurityInfo(hProc, out uint targetRid, out bool targetUiAccess);
+            return EvaluateProcessAccess(
+                _currentIntegrityRid,
+                _currentHasUiAccess,
+                openProcessSucceeded: true,
+                openProcessError: 0,
+                tokenOk,
+                targetRid,
+                targetUiAccess);
         }
         finally
         {
@@ -340,16 +487,34 @@ public sealed unsafe class MouseHookService : IDisposable
         }
     }
 
-    private static bool TryGetProcessIntegrityRid(IntPtr processHandle, out uint rid, out int win32Error)
+    internal static bool EvaluateProcessAccess(
+        uint currentIntegrityRid,
+        bool currentHasUiAccess,
+        bool openProcessSucceeded,
+        int openProcessError,
+        bool tokenQuerySucceeded,
+        uint targetIntegrityRid,
+        bool targetHasUiAccess)
+    {
+        if (!openProcessSucceeded)
+            return openProcessError == ErrorInvalidParameter;
+
+        if (!tokenQuerySucceeded)
+            return false;
+
+        if (targetHasUiAccess && !currentHasUiAccess)
+            return false;
+
+        return targetIntegrityRid <= currentIntegrityRid;
+    }
+
+    private static bool TryGetProcessSecurityInfo(IntPtr processHandle, out uint rid, out bool hasUiAccess)
     {
         rid = NativeMethods.SECURITY_MANDATORY_MEDIUM_RID;
-        win32Error = 0;
+        hasUiAccess = false;
 
         if (!NativeMethods.OpenProcessToken(processHandle, NativeMethods.TOKEN_QUERY, out IntPtr hToken))
-        {
-            win32Error = Marshal.GetLastWin32Error();
             return false;
-        }
 
         try
         {
@@ -357,7 +522,6 @@ public sealed unsafe class MouseHookService : IDisposable
             if (!NativeMethods.GetTokenInformation(hToken, NativeMethods.TokenIntegrityLevel, buffer, 128, out uint len) ||
                 len < (uint)sizeof(NativeMethods.TOKEN_MANDATORY_LABEL))
             {
-                win32Error = Marshal.GetLastWin32Error();
                 return false;
             }
 
@@ -366,14 +530,21 @@ public sealed unsafe class MouseHookService : IDisposable
                 return false;
 
             byte* countPtr = NativeMethods.GetSidSubAuthorityCount(label->Label.Sid);
-            if (countPtr == null || *countPtr == 0)
+            if (countPtr == null || *countPtr == 0 || *countPtr > 15)
                 return false;
 
             uint* ridPtr = NativeMethods.GetSidSubAuthority(label->Label.Sid, (uint)(*countPtr - 1));
             if (ridPtr == null)
                 return false;
 
+            if (!NativeMethods.GetTokenInformation(hToken, NativeMethods.TokenUIAccess, buffer, sizeof(uint), out uint uiAccessLen) ||
+                uiAccessLen < sizeof(uint))
+            {
+                return false;
+            }
+
             rid = *ridPtr;
+            hasUiAccess = *(uint*)buffer != 0;
             return true;
         }
         finally
@@ -387,6 +558,7 @@ public sealed unsafe class MouseHookService : IDisposable
         if (Interlocked.Exchange(ref _disposedFlag, 1) != 0)
             return;
 
+        InputObserved = null;
         _hookReadyEvent.Wait(500);
         uint threadId = Volatile.Read(ref _hookThreadId);
         if (threadId != 0)

@@ -18,6 +18,7 @@ public sealed class AccelerationEngine
     private const double RateEmaAlpha = 0.45;
 
     private long _lastTimestampTicks;
+    private bool _hasLastTick;
     private int _lastDirection;
     private double _smoothedSpeed;
 
@@ -38,10 +39,15 @@ public sealed class AccelerationEngine
         if (maxAcceleration <= 1.0 || speedClicksPerSec <= speedThreshold || speedThreshold >= ReferenceMaxSpeedClicksPerSec)
             return 1.0;
 
+        if (speedClicksPerSec >= ReferenceMaxSpeedClicksPerSec)
+            return maxAcceleration;
+
         double span = ReferenceMaxSpeedClicksPerSec - speedThreshold;
         double t = Math.Clamp((speedClicksPerSec - speedThreshold) / span, 0.0, 1.0);
         double curve = Math.Clamp(accelerationCurve, 1.0, 5.0);
-        return 1.0 + (maxAcceleration - 1.0) * Math.Pow(t, curve);
+        return curve == 1.0
+            ? 1.0 + (maxAcceleration - 1.0) * t
+            : 1.0 + (maxAcceleration - 1.0) * Math.Pow(t, curve);
     }
 
     public ScrollComputeResult ProcessWheelTick(
@@ -51,13 +57,15 @@ public sealed class AccelerationEngine
         AppSettings settings,
         int systemWheelScrollLines)
     {
+        ArgumentNullException.ThrowIfNull(settings);
+
         if (rawDelta == 0)
             return new ScrollComputeResult(0, 0, 1.0, 0.0);
 
         int direction = rawDelta > 0 ? 1 : -1;
-        double notches = Math.Abs(rawDelta) / (double)StandardWheelDelta;
+        double notches = Math.Abs((long)rawDelta) / (double)StandardWheelDelta;
 
-        if (_lastTimestampTicks == 0 || direction != _lastDirection || stopwatchFrequency <= 0)
+        if (!_hasLastTick || direction != _lastDirection || stopwatchFrequency <= 0)
         {
             _smoothedSpeed = 0.0;
         }
@@ -79,6 +87,7 @@ public sealed class AccelerationEngine
         }
 
         _lastTimestampTicks = timestampTicks;
+        _hasLastTick = true;
         _lastDirection = direction;
 
         double multiplier = ComputeMultiplier(
@@ -89,7 +98,10 @@ public sealed class AccelerationEngine
 
         int effectiveSystemLines = systemWheelScrollLines > 0 ? systemWheelScrollLines : 3;
         double deltaPerLine = StandardWheelDelta / (double)effectiveSystemLines;
-        double linesScrolled = notches * settings.LinesPerWheelTick * multiplier;
+        double safeLinesPerWheelTick = double.IsFinite(settings.LinesPerWheelTick)
+            ? Math.Clamp(settings.LinesPerWheelTick, 1.0, 10.0)
+            : 1.0;
+        double linesScrolled = notches * safeLinesPerWheelTick * multiplier;
         double targetDelta = direction * linesScrolled * deltaPerLine;
 
         return new ScrollComputeResult(targetDelta, _smoothedSpeed, multiplier, linesScrolled);
@@ -98,6 +110,7 @@ public sealed class AccelerationEngine
     public void Reset()
     {
         _lastTimestampTicks = 0;
+        _hasLastTick = false;
         _lastDirection = 0;
         _smoothedSpeed = 0.0;
     }

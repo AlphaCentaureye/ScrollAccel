@@ -1,4 +1,5 @@
 using System.IO;
+using System.Security;
 using Microsoft.Win32;
 
 namespace ScrollAccel.Services;
@@ -16,7 +17,7 @@ public static class StartupService
             using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: false);
             return key?.GetValue(AppValueName) is string value && !string.IsNullOrWhiteSpace(value);
         }
-        catch
+        catch (Exception ex) when (ex is UnauthorizedAccessException or SecurityException or IOException or ObjectDisposedException)
         {
             return false;
         }
@@ -29,8 +30,10 @@ public static class StartupService
             if (enable)
             {
                 string? exePath = Environment.ProcessPath;
-                if (string.IsNullOrEmpty(exePath) || !exePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                if (!IsValidExecutablePath(exePath))
+                {
                     return;
+                }
 
                 string expected = $"\"{exePath}\" --tray";
                 using (var readKey = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: false))
@@ -57,10 +60,62 @@ public static class StartupService
                 key?.DeleteValue(AppValueName, throwOnMissingValue: false);
             }
         }
-        catch
+        catch (Exception ex) when (ex is UnauthorizedAccessException or SecurityException or IOException or ObjectDisposedException)
         {
             // Standard user write failure shouldn't crash settings apply
         }
+    }
+
+    internal static bool IsValidExecutablePath(string? exePath)
+    {
+        if (string.IsNullOrWhiteSpace(exePath) ||
+            !Path.IsPathFullyQualified(exePath) ||
+            exePath.Contains('"', StringComparison.Ordinal) ||
+            !exePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        foreach (char c in exePath)
+        {
+            if (char.IsControl(c))
+                return false;
+        }
+
+        return true;
+    }
+
+    internal static bool IsMatchingNotifyIconEntry(string? tooltip, string? execPath, string? processPath, string exeName)
+    {
+        bool matchesTooltip = string.Equals(tooltip, AppValueName, StringComparison.OrdinalIgnoreCase) ||
+                              string.Equals(tooltip, "ScrollAccel (Disabled)", StringComparison.OrdinalIgnoreCase);
+        if (matchesTooltip)
+            return true;
+
+        if (string.IsNullOrWhiteSpace(execPath))
+            return false;
+
+        string cleaned = execPath.Trim().Trim('"');
+        if (Path.IsPathFullyQualified(cleaned))
+        {
+            if (!IsValidExecutablePath(processPath))
+                return false;
+
+            try
+            {
+                return string.Equals(
+                    Path.GetFullPath(cleaned),
+                    Path.GetFullPath(processPath!),
+                    StringComparison.OrdinalIgnoreCase);
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                return false;
+            }
+        }
+
+        // Windows 11 NotifyIconSettings often stores KnownFolder GUID prefixes like "{...}\ScrollAccel.exe"
+        return string.Equals(Path.GetFileName(cleaned), exeName, StringComparison.OrdinalIgnoreCase);
     }
 
     public static void ApplyTrayOverflowPreference(bool hideInOverflow)
@@ -71,6 +126,8 @@ public static class StartupService
             if (root is null) return;
 
             string exeName = Path.GetFileName(Environment.ProcessPath ?? "ScrollAccel.exe");
+            if (string.IsNullOrEmpty(exeName))
+                exeName = "ScrollAccel.exe";
             int targetPromoted = hideInOverflow ? 0 : 1;
 
             foreach (string subKeyName in root.GetSubKeyNames())
@@ -86,12 +143,7 @@ public static class StartupService
                     string? tooltip = readSubKey.GetValue("InitialTooltip") as string;
                     string? execPath = readSubKey.GetValue("ExecutablePath") as string;
 
-                    bool matchesTooltip = string.Equals(tooltip, AppValueName, StringComparison.OrdinalIgnoreCase) ||
-                                          string.Equals(tooltip, "ScrollAccel (Disabled)", StringComparison.OrdinalIgnoreCase);
-                    bool matchesExec = !string.IsNullOrEmpty(execPath) &&
-                                       execPath.EndsWith("\\" + exeName, StringComparison.OrdinalIgnoreCase);
-
-                    if (!matchesTooltip && !matchesExec)
+                    if (!IsMatchingNotifyIconEntry(tooltip, execPath, Environment.ProcessPath, exeName))
                         continue;
 
                     if (readSubKey.GetValue("IsPromoted") is int currentPromoted && currentPromoted == targetPromoted)
@@ -107,7 +159,7 @@ public static class StartupService
                 }
             }
         }
-        catch
+        catch (Exception ex) when (ex is UnauthorizedAccessException or SecurityException or IOException or ObjectDisposedException)
         {
             // Best-effort Windows 11 NotifyIconSettings update
         }
