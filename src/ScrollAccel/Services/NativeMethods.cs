@@ -48,6 +48,11 @@ internal static unsafe partial class NativeMethods
     public const ushort HID_USAGE_DIGITIZER_TOUCH_PAD = 0x05;
 
     public const uint SPI_GETWHEELSCROLLLINES = 0x0068;
+    public const uint SPI_GETMOUSEWHEELROUTING = 0x201C;
+    public const uint MOUSEWHEEL_ROUTING_FOCUS = 0;
+    public const uint MOUSEWHEEL_ROUTING_HYBRID = 1;
+    public const uint MOUSEWHEEL_ROUTING_MOUSE_POS = 2;
+    public const int WM_DISPLAYCHANGE = 0x007E;
     public const int WM_DPICHANGED = 0x02E0;
     public const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
     public const int DWMWA_BORDER_COLOR = 34;
@@ -76,17 +81,19 @@ internal static unsafe partial class NativeMethods
     public static readonly IntPtr HWND_MESSAGE = new(-3);
 
     // Unique tag written to dwExtraInfo on our SendInput calls to skip re-interception.
-    public static readonly UIntPtr InjectedEventTag = new(0x5343_524C_4143_4331UL);
+    public static readonly UIntPtr InjectedEventTag = UIntPtr.Size == 8
+        ? new UIntPtr(0x5343_524C_4143_4331UL)
+        : new UIntPtr(0x5343_4131U);
 
     [StructLayout(LayoutKind.Sequential)]
-    public struct POINT
+    internal struct POINT
     {
         public int X;
         public int Y;
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    public struct RECT
+    internal struct RECT
     {
         public int Left;
         public int Top;
@@ -95,7 +102,7 @@ internal static unsafe partial class NativeMethods
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    public struct MONITORINFO
+    internal struct MONITORINFO
     {
         public uint CbSize;
         public RECT RcMonitor;
@@ -104,7 +111,7 @@ internal static unsafe partial class NativeMethods
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    public struct MSLLHOOKSTRUCT
+    internal struct MSLLHOOKSTRUCT
     {
         public POINT Pt;
         public uint MouseData;
@@ -114,14 +121,14 @@ internal static unsafe partial class NativeMethods
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    public struct INPUT
+    internal struct INPUT
     {
         public uint Type;
         public MOUSEINPUT Mi;
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    public struct MOUSEINPUT
+    internal struct MOUSEINPUT
     {
         public int Dx;
         public int Dy;
@@ -132,7 +139,7 @@ internal static unsafe partial class NativeMethods
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    public struct RAWINPUTDEVICE
+    internal struct RAWINPUTDEVICE
     {
         public ushort UsUsagePage;
         public ushort UsUsage;
@@ -141,7 +148,7 @@ internal static unsafe partial class NativeMethods
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    public struct RAWINPUTHEADER
+    internal struct RAWINPUTHEADER
     {
         public uint DwType;
         public uint DwSize;
@@ -150,7 +157,7 @@ internal static unsafe partial class NativeMethods
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    public struct RID_DEVICE_INFO_MOUSE
+    internal struct RID_DEVICE_INFO_MOUSE
     {
         public uint DwId;
         public uint DwNumberOfButtons;
@@ -159,7 +166,7 @@ internal static unsafe partial class NativeMethods
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    public struct RID_DEVICE_INFO_KEYBOARD
+    internal struct RID_DEVICE_INFO_KEYBOARD
     {
         public uint DwType;
         public uint DwSubType;
@@ -170,7 +177,7 @@ internal static unsafe partial class NativeMethods
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    public struct RID_DEVICE_INFO_HID
+    internal struct RID_DEVICE_INFO_HID
     {
         public uint DwVendorId;
         public uint DwProductId;
@@ -179,9 +186,9 @@ internal static unsafe partial class NativeMethods
         public ushort UsUsage;
     }
 
-    // Matches Win32 sizeof(RID_DEVICE_INFO) == 32 bytes on x64
+    // Matches Win32 sizeof(RID_DEVICE_INFO) == 32 bytes
     [StructLayout(LayoutKind.Explicit)]
-    public struct RID_DEVICE_INFO
+    internal struct RID_DEVICE_INFO
     {
         [FieldOffset(0)] public uint CbSize;
         [FieldOffset(4)] public uint DwType;
@@ -191,7 +198,7 @@ internal static unsafe partial class NativeMethods
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    public struct NOTIFYICONDATAW
+    internal struct NOTIFYICONDATAW
     {
         public uint CbSize;
         public IntPtr HWnd;
@@ -211,7 +218,7 @@ internal static unsafe partial class NativeMethods
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    public struct MSG
+    internal struct MSG
     {
         public IntPtr Hwnd;
         public uint Message;
@@ -222,7 +229,7 @@ internal static unsafe partial class NativeMethods
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    public struct WNDCLASSEXW
+    internal struct WNDCLASSEXW
     {
         public uint CbSize;
         public uint Style;
@@ -239,20 +246,20 @@ internal static unsafe partial class NativeMethods
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    public struct SID_AND_ATTRIBUTES
+    internal struct SID_AND_ATTRIBUTES
     {
         public IntPtr Sid;
         public uint Attributes;
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    public struct TOKEN_MANDATORY_LABEL
+    internal struct TOKEN_MANDATORY_LABEL
     {
         public SID_AND_ATTRIBUTES Label;
     }
 
-    public delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
-    public delegate IntPtr WndProcDelegate(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+    internal delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
+    internal delegate IntPtr WndProcDelegate(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
     [DllImport("user32.dll", SetLastError = true)]
     public static extern IntPtr SetWindowsHookExW(int idHook, LowLevelMouseProc lpfn, IntPtr hMod, uint dwThreadId);

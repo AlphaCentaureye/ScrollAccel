@@ -204,4 +204,143 @@ public sealed class AppSettingsTests
                 Directory.Delete(tempDir, recursive: true);
         }
     }
+
+    [Fact]
+    public void SettingsStore_Load_HandlesNullLiteralOverflowExtremeDoublesAndTypeMismatches()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "ScrollAccelTests_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+
+        try
+        {
+            string[] edgePayloads =
+            [
+                "null",
+                "{\"SpeedThreshold\": 999999999999}",
+                "{\"Enabled\": \"true\"}",
+                "{\"LinesPerWheelTick\": 1e308, \"AccelerationCurve\": -1e308, \"MaxAcceleration\": 1e308}"
+            ];
+
+            for (int i = 0; i < edgePayloads.Length; i++)
+            {
+                string path = Path.Combine(tempDir, $"edge_{i}.json");
+                File.WriteAllText(path, edgePayloads[i]);
+                var loaded = SettingsStore.Load(path);
+
+                if (i == 3)
+                {
+                    Assert.Equal(10.0, loaded.LinesPerWheelTick);
+                    Assert.Equal(1.0, loaded.AccelerationCurve);
+                    Assert.Equal(12.0, loaded.MaxAcceleration);
+                }
+                else
+                {
+                    Assert.Equal(AppSettings.CreateDefaults(), loaded);
+                }
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void SettingsStore_SaveWhileConcurrentReaderHoldsFileShareDelete_Succeeds()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "ScrollAccelTests_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        string filePath = Path.Combine(tempDir, "settings.json");
+
+        try
+        {
+            var initial = AppSettings.CreateDefaults();
+            SettingsStore.Save(initial, filePath);
+
+            var updated = AppSettings.CreateDefaults();
+            updated.MaxAcceleration = 8.5;
+            updated.Enabled = false;
+
+            using (var reader = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
+            {
+                SettingsStore.Save(updated, filePath);
+                Assert.True(reader.Length > 0);
+            }
+
+            var reloaded = SettingsStore.Load(filePath);
+            Assert.Equal(updated, reloaded);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Equals_AndGetHashCode_ConsistentForExtremeDoublesAndSignedZero()
+    {
+        double bigA = 4_398_046_511_104.0; // 2^42, ULP < 0.001
+        double bigB = BitIncrement(bigA);
+        var extremeA = new AppSettings { AccelerationCurve = bigA };
+        var extremeB = new AppSettings { AccelerationCurve = bigB };
+
+        if (extremeA.Equals(extremeB))
+            Assert.Equal(extremeA.GetHashCode(), extremeB.GetHashCode());
+        else
+            Assert.False(extremeB.Equals(extremeA));
+
+        double negZero = -0.0;
+        var sNegZero = new AppSettings { LinesPerWheelTick = negZero };
+        var sPosZero = new AppSettings { LinesPerWheelTick = 0.0 };
+        Assert.True(sNegZero.Equals(sPosZero));
+        Assert.Equal(sNegZero.GetHashCode(), sPosZero.GetHashCode());
+
+        static double BitIncrement(double x) => Math.BitIncrement(x);
+    }
+
+    [Fact]
+    public void SettingsStore_ConcurrentSaveAndLoad_LeavesValidSettingsAndNoTempOrBakFiles()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), "ScrollAccelTests_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        string filePath = Path.Combine(tempDir, "settings.json");
+
+        try
+        {
+            SettingsStore.Save(AppSettings.CreateDefaults(), filePath);
+
+            Parallel.For(0, 6, workerId =>
+            {
+                for (int i = 0; i < 15; i++)
+                {
+                    if ((workerId + i) % 3 == 0)
+                    {
+                        var loaded = SettingsStore.Load(filePath);
+                        Assert.InRange(loaded.MaxAcceleration, 1.0, 12.0);
+                    }
+                    else
+                    {
+                        var toSave = AppSettings.CreateDefaults();
+                        toSave.MaxAcceleration = 2.0 + ((workerId + i) % 9);
+                        toSave.Enabled = ((workerId + i) & 1) == 0;
+                        SettingsStore.Save(toSave, filePath);
+                    }
+                }
+            });
+
+            string[] leftoverFiles = Directory.GetFiles(tempDir);
+            Assert.Single(leftoverFiles);
+            Assert.Equal(filePath, leftoverFiles[0]);
+            var finalLoaded = SettingsStore.Load(filePath, out bool existed);
+            Assert.True(existed);
+            Assert.InRange(finalLoaded.MaxAcceleration, 1.0, 12.0);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
 }

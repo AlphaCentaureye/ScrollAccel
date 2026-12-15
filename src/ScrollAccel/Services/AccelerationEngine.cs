@@ -2,13 +2,13 @@ using ScrollAccel.Models;
 
 namespace ScrollAccel.Services;
 
-public readonly record struct ScrollComputeResult(
+internal readonly record struct ScrollComputeResult(
     double TargetDelta,
     double SpeedClicksPerSec,
     double Multiplier,
     double LinesScrolled = 0.0);
 
-public sealed class AccelerationEngine
+internal sealed class AccelerationEngine
 {
     public const double ReferenceMaxSpeedClicksPerSec = 15.0;
     public const int StandardWheelDelta = 120;
@@ -43,7 +43,11 @@ public sealed class AccelerationEngine
             return maxAcceleration;
 
         double span = ReferenceMaxSpeedClicksPerSec - speedThreshold;
-        double t = Math.Clamp((speedClicksPerSec - speedThreshold) / span, 0.0, 1.0);
+        double num = speedClicksPerSec - speedThreshold;
+        if (!double.IsFinite(span) || !double.IsFinite(num) || span <= 0.0)
+            return 1.0;
+
+        double t = Math.Clamp(num / span, 0.0, 1.0);
         double curve = Math.Clamp(accelerationCurve, 1.0, 5.0);
         return curve == 1.0
             ? 1.0 + (maxAcceleration - 1.0) * t

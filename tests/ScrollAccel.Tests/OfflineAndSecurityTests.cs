@@ -174,5 +174,81 @@ public sealed class OfflineAndSecurityTests
 
         // Matching rooted path should match
         Assert.True(StartupService.IsMatchingNotifyIconEntry("OtherApp", "\"C:\\Apps\\ScrollAccel.exe\"", @"C:\Apps\ScrollAccel.exe", "ScrollAccel.exe"));
+
+        // Non-GUID relative paths must NOT match
+        Assert.False(StartupService.IsMatchingNotifyIconEntry("OtherApp", @"other\ScrollAccel.exe", @"C:\Apps\ScrollAccel.exe", "ScrollAccel.exe"));
+        Assert.False(StartupService.IsMatchingNotifyIconEntry("OtherApp", "ScrollAccel.exe", @"C:\Apps\ScrollAccel.exe", "ScrollAccel.exe"));
+        Assert.False(StartupService.IsMatchingNotifyIconEntry("OtherApp", @"{not-a-guid}\ScrollAccel.exe", @"C:\Apps\ScrollAccel.exe", "ScrollAccel.exe"));
+    }
+
+    [Fact]
+    public void StartupService_TryExtractRunExecutablePath_ValidatesQuotedAndUnquotedCommands()
+    {
+        Assert.True(StartupService.TryExtractRunExecutablePath("\"C:\\Program Files\\ScrollAccel\\ScrollAccel.exe\" --tray", out string quotedPath));
+        Assert.Equal(@"C:\Program Files\ScrollAccel\ScrollAccel.exe", quotedPath);
+
+        Assert.True(StartupService.TryExtractRunExecutablePath(@"C:\Apps\ScrollAccel.exe", out string plainPath));
+        Assert.Equal(@"C:\Apps\ScrollAccel.exe", plainPath);
+
+        Assert.False(StartupService.TryExtractRunExecutablePath(null, out _));
+        Assert.False(StartupService.TryExtractRunExecutablePath("   ", out _));
+        Assert.False(StartupService.TryExtractRunExecutablePath("\"C:\\Apps\\ScrollAccel.exe\"extra", out _));
+        Assert.False(StartupService.TryExtractRunExecutablePath(@"relative\ScrollAccel.exe", out _));
+        Assert.False(StartupService.TryExtractRunExecutablePath(@"C:\Apps\bad.bat --tray", out _));
+    }
+
+    [Fact]
+    public void App_SingleInstanceSync_AcquiresSignalsAndRejectsSecondOwner()
+    {
+        Assert.True(App.IsTrayStartupArgument(["--tray"]));
+        Assert.True(App.IsTrayStartupArgument(["-tray"]));
+        Assert.True(App.IsTrayStartupArgument(["--minimized"]));
+        Assert.False(App.IsTrayStartupArgument(["--settings"]));
+
+        string suffix = Guid.NewGuid().ToString("N");
+        string mutexName = $@"Local\ScrollAccel.Test.Mutex.{suffix}";
+        string eventName = $@"Local\ScrollAccel.Test.Event.{suffix}";
+
+        Mutex? m1 = null;
+        EventWaitHandle? e1 = null;
+        bool created1 = false;
+        try
+        {
+            Assert.True(App.TryAcquireSingleInstanceSyncObjects(mutexName, eventName, out m1, out e1, out created1));
+            Assert.True(created1);
+            Assert.NotNull(m1);
+            Assert.NotNull(e1);
+
+            Mutex? m2 = null;
+            EventWaitHandle? e2 = null;
+            try
+            {
+                Assert.True(App.TryAcquireSingleInstanceSyncObjects(mutexName, eventName, out m2, out e2, out bool created2));
+                Assert.False(created2);
+                Assert.NotNull(m2);
+                Assert.NotNull(e2);
+
+                Assert.True(e2!.Set());
+                Assert.True(e1!.WaitOne(1000));
+            }
+            finally
+            {
+                e2?.Dispose();
+                m2?.Dispose();
+            }
+        }
+        finally
+        {
+            e1?.Dispose();
+            try
+            {
+                if (m1 is not null && created1)
+                    m1.ReleaseMutex();
+            }
+            finally
+            {
+                m1?.Dispose();
+            }
+        }
     }
 }

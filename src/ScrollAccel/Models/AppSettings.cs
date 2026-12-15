@@ -5,21 +5,21 @@ using System.Text.Json.Serialization;
 
 namespace ScrollAccel.Models;
 
-public enum AppThemeMode
+internal enum AppThemeMode
 {
     System = 0,
     Dark = 1,
     Light = 2
 }
 
-public enum TestInputMode
+internal enum TestInputMode
 {
     AutoDetect = 0,
     ForceExternalMouse = 1,
     ForceTrackpad = 2
 }
 
-public sealed class AppSettings : IEquatable<AppSettings>
+internal sealed class AppSettings : IEquatable<AppSettings>
 {
     public double LinesPerWheelTick { get; set; } = 1.0;
     public double AccelerationCurve { get; set; } = 2.10;
@@ -128,18 +128,20 @@ public sealed class AppSettings : IEquatable<AppSettings>
         if (!double.IsFinite(a) || !double.IsFinite(b))
             return double.IsNaN(a) ? double.IsNaN(b) : a == b;
 
-        return Math.Abs(Math.Round(a, digits) - Math.Round(b, digits)) < 0.001;
+        return NormalizeZero(Math.Round(a, digits)) == NormalizeZero(Math.Round(b, digits));
     }
 
     private static void AddRoundedHash(ref HashCode hash, double value, int digits)
     {
         if (double.IsFinite(value))
-            hash.Add(Math.Round(value, digits));
+            hash.Add(NormalizeZero(Math.Round(value, digits)));
         else if (double.IsNaN(value))
             hash.Add(double.NaN);
         else
             hash.Add(value);
     }
+
+    private static double NormalizeZero(double value) => value == 0.0 ? 0.0 : value;
 }
 
 [JsonSourceGenerationOptions(WriteIndented = true, UseStringEnumConverter = true)]
@@ -148,9 +150,10 @@ internal sealed partial class AppSettingsJsonContext : JsonSerializerContext
 {
 }
 
-public static class SettingsStore
+internal static class SettingsStore
 {
     private const long MaxSettingsFileBytes = 64 * 1024;
+    private static readonly object SaveLock = new();
 
     private static readonly AppSettingsJsonContext JsonContext = new(
         new JsonSerializerOptions(AppSettingsJsonContext.Default.Options)
@@ -175,7 +178,7 @@ public static class SettingsStore
                 path,
                 FileMode.Open,
                 FileAccess.Read,
-                FileShare.Read,
+                FileShare.Read | FileShare.Delete,
                 bufferSize: 4096,
                 FileOptions.SequentialScan);
 
@@ -240,27 +243,73 @@ public static class SettingsStore
             Directory.CreateDirectory(directory);
 
         string tempPath = $"{path}.{Guid.NewGuid():N}.tmp";
-        try
-        {
-            using (var fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-            {
-                JsonSerializer.Serialize(fs, settings, JsonContext.AppSettings);
-                fs.Flush(flushToDisk: true);
-            }
-            File.Move(tempPath, path, overwrite: true);
-        }
-        catch
+        lock (SaveLock)
         {
             try
             {
-                if (File.Exists(tempPath))
-                    File.Delete(tempPath);
+                using (var fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    JsonSerializer.Serialize(fs, settings, JsonContext.AppSettings);
+                    fs.Flush(flushToDisk: true);
+                }
+                MoveTempIntoPlace(tempPath, path);
+            }
+            catch
+            {
+                try
+                {
+                    if (File.Exists(tempPath))
+                        File.Delete(tempPath);
+                }
+                catch (Exception cleanupEx) when (cleanupEx is IOException or UnauthorizedAccessException)
+                {
+                    // Ignore cleanup failure
+                }
+                throw;
+            }
+        }
+    }
+
+    private static void MoveTempIntoPlace(string tempPath, string path)
+    {
+        try
+        {
+            File.Move(tempPath, path, overwrite: true);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException && File.Exists(path))
+        {
+            // On Windows, replacing an open file (even with FileShare.Delete) fails with ERROR_ACCESS_DENIED.
+            // Renaming the open file aside first succeeds when FileShare.Delete is held, allowing atomic swap.
+            string backupPath = $"{path}.{Guid.NewGuid():N}.bak";
+            File.Move(path, backupPath, overwrite: false);
+            try
+            {
+                File.Move(tempPath, path, overwrite: false);
+            }
+            catch
+            {
+                try
+                {
+                    if (!File.Exists(path) && File.Exists(backupPath))
+                        File.Move(backupPath, path, overwrite: false);
+                    else if (File.Exists(backupPath))
+                        File.Delete(backupPath);
+                }
+                catch (Exception restoreEx) when (restoreEx is IOException or UnauthorizedAccessException)
+                {
+                    // Best-effort restore or cleanup
+                }
+                throw;
+            }
+
+            try
+            {
+                File.Delete(backupPath);
             }
             catch (Exception cleanupEx) when (cleanupEx is IOException or UnauthorizedAccessException)
             {
-                // Ignore cleanup failure
+                // Ignore cleanup failure if reader still blocks deletion
             }
-            throw;
         }
     }
 }

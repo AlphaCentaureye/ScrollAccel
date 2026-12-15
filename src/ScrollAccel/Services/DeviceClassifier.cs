@@ -3,14 +3,14 @@ using System.Runtime.InteropServices;
 
 namespace ScrollAccel.Services;
 
-public enum InputDeviceKind
+internal enum InputDeviceKind
 {
     Unknown = 0,
     ExternalMouse = 1,
     BuiltInTrackpad = 2
 }
 
-public sealed unsafe class DeviceClassifier : IDisposable
+internal sealed unsafe class DeviceClassifier : IDisposable
 {
     private const long TouchpadRecentWindowMs = 180;
     private const long TouchpadSubDetentWindowMs = 400;
@@ -28,6 +28,7 @@ public sealed unsafe class DeviceClassifier : IDisposable
     private static readonly string[] AcpiPrefixes = ["ACPI\\", "ACPI#"];
 
     private readonly Dictionary<IntPtr, InputDeviceKind> _deviceCache = new();
+    private readonly object _cacheLock = new();
     private readonly long _touchpadRecentTicks = Stopwatch.Frequency * TouchpadRecentWindowMs / 1000;
     private readonly long _touchpadSubDetentTicks = Stopwatch.Frequency * TouchpadSubDetentWindowMs / 1000;
     private readonly long _legacyTrackpadActiveTicks = Stopwatch.Frequency * LegacyTrackpadActiveWindowMs / 1000;
@@ -45,9 +46,11 @@ public sealed unsafe class DeviceClassifier : IDisposable
     private int _lastMouseKind = (int)InputDeviceKind.Unknown;
     private int _hasTouchpadDevice;
     private int _desiredActive = 1;
+    private volatile bool _isRegisteredForTest;
     private int _disposedFlag;
 
     private bool IsDisposed => Volatile.Read(ref _disposedFlag) != 0;
+    internal bool IsRawInputRegisteredForTest => _isRegisteredForTest;
 
     public DeviceClassifier()
         : this(startRawInputListener: true, startActive: true)
@@ -69,7 +72,7 @@ public sealed unsafe class DeviceClassifier : IDisposable
         {
             IsBackground = true,
             Name = "ScrollAccel.RawInput",
-            Priority = ThreadPriority.Normal
+            Priority = ThreadPriority.AboveNormal
         };
         _rawInputThread.Start();
         _readyEvent.Wait(2000);
@@ -238,20 +241,18 @@ public sealed unsafe class DeviceClassifier : IDisposable
         if (wantActive)
         {
             if (RegisterDevices(hwnd))
+            {
                 isRegistered = true;
+                _isRegisteredForTest = true;
+            }
         }
         else
         {
             UnregisterDevices();
             isRegistered = false;
-            _deviceCache.Clear();
-            _lastRawDeviceHandle = IntPtr.Zero;
-            _lastRawDeviceKind = InputDeviceKind.Unknown;
-            _publishedMouseKind = InputDeviceKind.Unknown;
-            Volatile.Write(ref _hasTouchpadDevice, 0);
-            Volatile.Write(ref _lastTouchpadHidTicks, 0);
-            Volatile.Write(ref _lastMouseEventTicks, 0);
-            Volatile.Write(ref _lastMouseKind, (int)InputDeviceKind.Unknown);
+            lock (_cacheLock)
+                ResetDeviceCacheLocked(clearTouchpadPresence: true);
+            _isRegisteredForTest = false;
         }
     }
 
@@ -295,9 +296,16 @@ public sealed unsafe class DeviceClassifier : IDisposable
                     hInstance,
                     IntPtr.Zero);
 
-                if (hwnd != IntPtr.Zero && Volatile.Read(ref _desiredActive) != 0)
+                if (hwnd != IntPtr.Zero && !IsDisposed && Volatile.Read(ref _desiredActive) != 0)
                 {
                     isRegistered = RegisterDevices(hwnd);
+                    _isRegisteredForTest = isRegistered;
+                    if (isRegistered && IsDisposed)
+                    {
+                        UnregisterDevices();
+                        isRegistered = false;
+                        _isRegisteredForTest = false;
+                    }
                 }
             }
         }
@@ -327,7 +335,10 @@ public sealed unsafe class DeviceClassifier : IDisposable
         {
             Volatile.Write(ref _rawInputThreadId, 0);
             if (isRegistered)
+            {
                 UnregisterDevices();
+                _isRegisteredForTest = false;
+            }
             if (hwnd != IntPtr.Zero)
                 NativeMethods.DestroyWindow(hwnd);
             if (classAtom != 0)
@@ -366,49 +377,60 @@ public sealed unsafe class DeviceClassifier : IDisposable
     {
         const nint GidcArrival = 1;
 
-        if (hDevice == IntPtr.Zero)
+        lock (_cacheLock)
         {
-            _deviceCache.Clear();
-            _lastRawDeviceHandle = IntPtr.Zero;
-            _lastRawDeviceKind = InputDeviceKind.Unknown;
-            _publishedMouseKind = InputDeviceKind.Unknown;
+            if (hDevice == IntPtr.Zero)
+            {
+                ResetDeviceCacheLocked(clearTouchpadPresence: true);
+                return;
+            }
+
+            if (_lastRawDeviceHandle == hDevice)
+            {
+                _lastRawDeviceHandle = IntPtr.Zero;
+                _lastRawDeviceKind = InputDeviceKind.Unknown;
+            }
+
+            if (_deviceCache.Remove(hDevice, out var removedKind) &&
+                removedKind == InputDeviceKind.BuiltInTrackpad &&
+                wParam != (IntPtr)GidcArrival)
+            {
+                bool anyTouchpadRemaining = false;
+                foreach (var kind in _deviceCache.Values)
+                {
+                    if (kind == InputDeviceKind.BuiltInTrackpad)
+                    {
+                        anyTouchpadRemaining = true;
+                        break;
+                    }
+                }
+                Volatile.Write(ref _hasTouchpadDevice, anyTouchpadRemaining ? 1 : 0);
+                if (!anyTouchpadRemaining)
+                {
+                    Volatile.Write(ref _lastTouchpadHidTicks, 0);
+                    if (_publishedMouseKind == InputDeviceKind.BuiltInTrackpad)
+                    {
+                        _publishedMouseKind = InputDeviceKind.Unknown;
+                        Volatile.Write(ref _lastMouseKind, (int)InputDeviceKind.Unknown);
+                        Volatile.Write(ref _lastMouseEventTicks, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    private void ResetDeviceCacheLocked(bool clearTouchpadPresence)
+    {
+        _deviceCache.Clear();
+        _lastRawDeviceHandle = IntPtr.Zero;
+        _lastRawDeviceKind = InputDeviceKind.Unknown;
+        _publishedMouseKind = InputDeviceKind.Unknown;
+        Volatile.Write(ref _lastMouseEventTicks, 0);
+        Volatile.Write(ref _lastMouseKind, (int)InputDeviceKind.Unknown);
+        if (clearTouchpadPresence)
+        {
             Volatile.Write(ref _hasTouchpadDevice, 0);
             Volatile.Write(ref _lastTouchpadHidTicks, 0);
-            Volatile.Write(ref _lastMouseEventTicks, 0);
-            Volatile.Write(ref _lastMouseKind, (int)InputDeviceKind.Unknown);
-            return;
-        }
-
-        if (_lastRawDeviceHandle == hDevice)
-        {
-            _lastRawDeviceHandle = IntPtr.Zero;
-            _lastRawDeviceKind = InputDeviceKind.Unknown;
-        }
-
-        if (_deviceCache.Remove(hDevice, out var removedKind) &&
-            removedKind == InputDeviceKind.BuiltInTrackpad &&
-            wParam != (IntPtr)GidcArrival)
-        {
-            bool anyTouchpadRemaining = false;
-            foreach (var kind in _deviceCache.Values)
-            {
-                if (kind == InputDeviceKind.BuiltInTrackpad)
-                {
-                    anyTouchpadRemaining = true;
-                    break;
-                }
-            }
-            Volatile.Write(ref _hasTouchpadDevice, anyTouchpadRemaining ? 1 : 0);
-            if (!anyTouchpadRemaining)
-            {
-                Volatile.Write(ref _lastTouchpadHidTicks, 0);
-                if (_publishedMouseKind == InputDeviceKind.BuiltInTrackpad)
-                {
-                    _publishedMouseKind = InputDeviceKind.Unknown;
-                    Volatile.Write(ref _lastMouseKind, (int)InputDeviceKind.Unknown);
-                    Volatile.Write(ref _lastMouseEventTicks, 0);
-                }
-            }
         }
     }
 
@@ -425,7 +447,9 @@ public sealed unsafe class DeviceClassifier : IDisposable
 
         if (header.DwType == NativeMethods.RIM_TYPEHID)
         {
-            var kind = GetOrClassifyDevice(header.HDevice, isHidQuery: true);
+            InputDeviceKind kind;
+            lock (_cacheLock)
+                kind = GetOrClassifyDeviceLocked(header.HDevice, isHidQuery: true);
             if (kind == InputDeviceKind.BuiltInTrackpad)
             {
                 Volatile.Write(ref _hasTouchpadDevice, 1);
@@ -447,18 +471,65 @@ public sealed unsafe class DeviceClassifier : IDisposable
         if (hDevice == IntPtr.Zero)
             return;
 
-        var kind = simulatedDeviceKind ?? GetOrClassifyDevice(hDevice, isHidQuery: false);
-        if (kind == InputDeviceKind.BuiltInTrackpad)
-            Volatile.Write(ref _lastMouseEventTicks, Stopwatch.GetTimestamp());
-
-        if (_publishedMouseKind != kind)
+        lock (_cacheLock)
         {
-            _publishedMouseKind = kind;
-            Volatile.Write(ref _lastMouseKind, (int)kind);
+            var kind = simulatedDeviceKind ?? GetOrClassifyDeviceLocked(hDevice, isHidQuery: false);
+            if (kind == InputDeviceKind.BuiltInTrackpad)
+                Volatile.Write(ref _lastMouseEventTicks, Stopwatch.GetTimestamp());
+
+            if (_publishedMouseKind != kind)
+            {
+                _publishedMouseKind = kind;
+                Volatile.Write(ref _lastMouseKind, (int)kind);
+            }
         }
     }
 
-    private InputDeviceKind GetOrClassifyDevice(IntPtr hDevice, bool isHidQuery)
+    internal void SeedCachedDeviceForTest(IntPtr hDevice, InputDeviceKind kind, bool recordTouchpadHid = false, long? timestampTicks = null)
+    {
+        if (hDevice == IntPtr.Zero)
+            return;
+
+        lock (_cacheLock)
+        {
+            if (!_deviceCache.ContainsKey(hDevice) && _deviceCache.Count >= MaxDeviceCacheEntries)
+                EvictOneCacheEntryLocked();
+
+            _deviceCache[hDevice] = kind;
+            _lastRawDeviceHandle = hDevice;
+            _lastRawDeviceKind = kind;
+
+            long now = timestampTicks ?? Stopwatch.GetTimestamp();
+            if (kind == InputDeviceKind.BuiltInTrackpad)
+            {
+                Volatile.Write(ref _hasTouchpadDevice, 1);
+                if (recordTouchpadHid)
+                {
+                    Volatile.Write(ref _lastTouchpadHidTicks, now);
+                    return;
+                }
+                Volatile.Write(ref _lastMouseEventTicks, now);
+            }
+
+            if (_publishedMouseKind != kind)
+            {
+                _publishedMouseKind = kind;
+                Volatile.Write(ref _lastMouseKind, (int)kind);
+            }
+        }
+    }
+
+    internal int CachedDeviceCountForTest
+    {
+        get
+        {
+            lock (_cacheLock)
+                return _deviceCache.Count;
+        }
+    }
+    internal bool HasTouchpadDeviceForTest => Volatile.Read(ref _hasTouchpadDevice) != 0;
+
+    private InputDeviceKind GetOrClassifyDeviceLocked(IntPtr hDevice, bool isHidQuery)
     {
         if (hDevice == IntPtr.Zero)
             return InputDeviceKind.Unknown;
@@ -469,7 +540,7 @@ public sealed unsafe class DeviceClassifier : IDisposable
         if (!_deviceCache.TryGetValue(hDevice, out var kind))
         {
             if (_deviceCache.Count >= MaxDeviceCacheEntries)
-                _deviceCache.Clear();
+                EvictOneCacheEntryLocked();
 
             kind = QueryDeviceKind(hDevice, isHidQuery);
             _deviceCache[hDevice] = kind;
@@ -478,6 +549,44 @@ public sealed unsafe class DeviceClassifier : IDisposable
         _lastRawDeviceHandle = hDevice;
         _lastRawDeviceKind = kind;
         return kind;
+    }
+
+    private void EvictOneCacheEntryLocked()
+    {
+        IntPtr candidate = IntPtr.Zero;
+        bool foundCandidate = false;
+
+        foreach (var kvp in _deviceCache)
+        {
+            if (kvp.Key == _lastRawDeviceHandle)
+                continue;
+
+            if (kvp.Value != InputDeviceKind.BuiltInTrackpad)
+            {
+                candidate = kvp.Key;
+                foundCandidate = true;
+                break;
+            }
+
+            if (!foundCandidate)
+            {
+                candidate = kvp.Key;
+                foundCandidate = true;
+            }
+        }
+
+        if (!foundCandidate)
+        {
+            foreach (var kvp in _deviceCache)
+            {
+                candidate = kvp.Key;
+                foundCandidate = true;
+                break;
+            }
+        }
+
+        if (foundCandidate)
+            _deviceCache.Remove(candidate);
     }
 
     private static InputDeviceKind QueryDeviceKind(IntPtr hDevice, bool isHidQuery)
@@ -490,6 +599,7 @@ public sealed unsafe class DeviceClassifier : IDisposable
             };
             uint infoSize = info.CbSize;
             if (NativeMethods.GetRawInputDeviceInfoW(hDevice, NativeMethods.RIDI_DEVICEINFO, &info, ref infoSize) != unchecked((uint)-1) &&
+                infoSize >= (uint)sizeof(NativeMethods.RID_DEVICE_INFO) &&
                 info.DwType == NativeMethods.RIM_TYPEHID &&
                 info.Hid.UsUsagePage == NativeMethods.HID_USAGE_PAGE_DIGITIZER &&
                 info.Hid.UsUsage == NativeMethods.HID_USAGE_DIGITIZER_TOUCH_PAD)

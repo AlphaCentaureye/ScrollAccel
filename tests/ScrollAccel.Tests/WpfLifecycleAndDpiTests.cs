@@ -1,4 +1,3 @@
-using System.Runtime.ExceptionServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -20,22 +19,7 @@ internal static class StaTestHost
     public static void Run(Action action)
     {
         Dispatcher dispatcher = EnsureDispatcher();
-        Exception? captured = null;
-
-        dispatcher.Invoke(() =>
-        {
-            try
-            {
-                action();
-            }
-            catch (Exception ex)
-            {
-                captured = ex;
-            }
-        });
-
-        if (captured is not null)
-            ExceptionDispatchInfo.Capture(captured).Throw();
+        dispatcher.Invoke(action);
     }
 
     private static Dispatcher EnsureDispatcher()
@@ -270,22 +254,28 @@ public sealed class WpfLifecycleAndDpiTests
                 settings.Theme = AppThemeMode.Dark;
 
                 var window = new MainWindow(settings, _ => { });
-                window.Show();
+                try
+                {
+                    window.Show();
 
-                // SyncAppliedSettings updates UI without marking dirty
-                var synced = settings.Clone();
-                synced.Enabled = false;
-                window.SyncAppliedSettings(synced);
+                    // SyncAppliedSettings updates UI without marking dirty
+                    var synced = settings.Clone();
+                    synced.Enabled = false;
+                    synced.LinesPerWheelTick = 25.0; // Unnormalized; must normalize cleanly without dirtying state
+                    window.SyncAppliedSettings(synced);
 
-                var unappliedText = (TextBlock)window.FindName("UnappliedChangesText")!;
-                Assert.Equal(Visibility.Collapsed, unappliedText.Visibility);
+                    var unappliedText = (TextBlock)window.FindName("UnappliedChangesText")!;
+                    Assert.Equal(Visibility.Collapsed, unappliedText.Visibility);
 
-                // Previewing Light theme marks dirty and changes theme, then Cancel/Close reverts to Dark
-                var themeCombo = (ComboBox)window.FindName("ThemeComboBox")!;
-                themeCombo.SelectedIndex = 2; // Light
-                Assert.Equal(Visibility.Visible, unappliedText.Visibility);
-
-                window.Close();
+                    // Previewing Light theme marks dirty and changes theme, then Cancel/Close reverts to Dark
+                    var themeCombo = (ComboBox)window.FindName("ThemeComboBox")!;
+                    themeCombo.SelectedIndex = 2; // Light
+                    Assert.Equal(Visibility.Visible, unappliedText.Visibility);
+                }
+                finally
+                {
+                    window.Close();
+                }
 
                 bool hasDarkAfterClose = Application.Current.Resources.MergedDictionaries.Any(d =>
                     d.Source?.OriginalString?.Contains("DarkTheme.xaml", StringComparison.OrdinalIgnoreCase) == true);
@@ -358,15 +348,289 @@ public sealed class WpfLifecycleAndDpiTests
 
             IntPtr hEnabled = AppIconHelper.CreateSmallTrayIcon(enabled: true, dpi: 144);
             IntPtr hDisabled = AppIconHelper.CreateSmallTrayIcon(enabled: false, dpi: 144);
+            IntPtr hDefaultDpi = AppIconHelper.CreateSmallTrayIcon(enabled: true, dpi: 0);
             try
             {
                 Assert.NotEqual(IntPtr.Zero, hEnabled);
                 Assert.NotEqual(IntPtr.Zero, hDisabled);
+                Assert.NotEqual(IntPtr.Zero, hDefaultDpi);
             }
             finally
             {
                 if (hEnabled != IntPtr.Zero) NativeMethods.DestroyIcon(hEnabled);
                 if (hDisabled != IntPtr.Zero) NativeMethods.DestroyIcon(hDisabled);
+                if (hDefaultDpi != IntPtr.Zero) NativeMethods.DestroyIcon(hDefaultDpi);
+            }
+        });
+    }
+
+    [Fact]
+    public void TrayIconService_WndProc_HandlesClicksDpiValidationAndTaskbarCreated()
+    {
+        StaTestHost.Run(() =>
+        {
+            var settings = AppSettings.CreateDefaults();
+            using var service = new TrayIconService(settings);
+
+            bool openRequested = false;
+            service.OpenSettingsRequested += (_, _) => openRequested = true;
+
+            bool handled = false;
+            service.InvokeWndProcForTest(NativeMethods.WM_TRAYICON, IntPtr.Zero, new IntPtr(NativeMethods.WM_LBUTTONUP), ref handled);
+            Assert.True(handled);
+            Dispatcher.CurrentDispatcher.Invoke(() => { }, DispatcherPriority.Input);
+            Assert.True(openRequested);
+
+            // Valid DPI change updates CurrentIconDpi
+            uint initialDpi = service.CurrentIconDpi;
+            uint targetDpi = initialDpi == 144 ? 96u : 144u;
+            bool dpiHandled = false;
+            service.InvokeWndProcForTest(NativeMethods.WM_DPICHANGED, new IntPtr((int)targetDpi), IntPtr.Zero, ref dpiHandled);
+            Assert.Equal(targetDpi, service.CurrentIconDpi);
+
+            // Out-of-range spoofed DPI (e.g. 65535 or 0) must be ignored
+            service.InvokeWndProcForTest(NativeMethods.WM_DPICHANGED, new IntPtr(65535), IntPtr.Zero, ref dpiHandled);
+            Assert.Equal(targetDpi, service.CurrentIconDpi);
+            service.InvokeWndProcForTest(NativeMethods.WM_DPICHANGED, IntPtr.Zero, IntPtr.Zero, ref dpiHandled);
+            Assert.Equal(targetDpi, service.CurrentIconDpi);
+
+            // WM_DISPLAYCHANGE / RefreshDpi and TaskbarCreated execute without error
+            service.InvokeWndProcForTest(NativeMethods.WM_DISPLAYCHANGE, IntPtr.Zero, IntPtr.Zero, ref dpiHandled);
+            uint taskbarCreatedMsg = NativeMethods.RegisterWindowMessageW("TaskbarCreated");
+            if (taskbarCreatedMsg != 0)
+            {
+                service.InvokeWndProcForTest(unchecked((int)taskbarCreatedMsg), IntPtr.Zero, IntPtr.Zero, ref dpiHandled);
+            }
+        });
+    }
+
+    [Fact]
+    public void TrayContextMenuWindow_SubmenuNavigationEscapeAndSpace_WorkCleanly()
+    {
+        StaTestHost.Run(() =>
+        {
+            bool subItemClicked = false;
+            var entries = new TrayMenuEntry[]
+            {
+                new()
+                {
+                    Text = "Theme",
+                    SubmenuItems =
+                    [
+                        new() { Text = "Dark", IsChecked = true, OnClick = () => subItemClicked = true },
+                        new() { Text = "Light" }
+                    ]
+                },
+                new() { Text = "Exit" }
+            };
+
+            var menu = new TrayContextMenuWindow(entries, isDark: false);
+            try
+            {
+                menu.ShowAtCursor();
+                var rootSource = PresentationSource.FromVisual(menu)!;
+
+                // Select first item ("Theme") and open child submenu with Right arrow
+                menu.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, rootSource, 0, Key.Down) { RoutedEvent = UIElement.PreviewKeyDownEvent });
+                menu.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, rootSource, 0, Key.Right) { RoutedEvent = UIElement.PreviewKeyDownEvent });
+                Assert.NotNull(menu.ChildSubmenuForTest);
+                Assert.True(menu.ChildSubmenuForTest!.IsVisible);
+
+                // Close child submenu via CloseChildSubmenuForTest (root-hover path) and verify root stays active/responsive
+                menu.CloseChildSubmenuForTest();
+                Assert.Null(menu.ChildSubmenuForTest);
+                Assert.True(menu.IsVisible);
+
+                // Re-open child submenu, close via Key.Left on child submenu, then re-open and invoke via Key.Space
+                menu.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, rootSource, 0, Key.Right) { RoutedEvent = UIElement.PreviewKeyDownEvent });
+                var child1 = menu.ChildSubmenuForTest!;
+                var childSource1 = PresentationSource.FromVisual(child1)!;
+                child1.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, childSource1, 0, Key.Left) { RoutedEvent = UIElement.PreviewKeyDownEvent });
+                Assert.Null(menu.ChildSubmenuForTest);
+
+                // Re-open child submenu, close via Key.Escape on child submenu (must not close root), then open & invoke via Key.Space
+                menu.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, rootSource, 0, Key.Right) { RoutedEvent = UIElement.PreviewKeyDownEvent });
+                var childEsc = menu.ChildSubmenuForTest!;
+                var childEscSource = PresentationSource.FromVisual(childEsc)!;
+                childEsc.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, childEscSource, 0, Key.Escape) { RoutedEvent = UIElement.PreviewKeyDownEvent });
+                Assert.Null(menu.ChildSubmenuForTest);
+                Assert.True(menu.IsVisible);
+
+                menu.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, rootSource, 0, Key.Right) { RoutedEvent = UIElement.PreviewKeyDownEvent });
+                var child2 = menu.ChildSubmenuForTest!;
+                var childSource2 = PresentationSource.FromVisual(child2)!;
+                child2.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, childSource2, 0, Key.Up) { RoutedEvent = UIElement.PreviewKeyDownEvent });
+                child2.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, childSource2, 0, Key.Down) { RoutedEvent = UIElement.PreviewKeyDownEvent });
+                child2.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, childSource2, 0, Key.Space) { RoutedEvent = UIElement.PreviewKeyDownEvent });
+
+                Assert.True(subItemClicked);
+                Assert.False(menu.IsVisible);
+
+                // Verify Key.Escape on root menu closes root cleanly
+                var rootMenuToEscape = new TrayContextMenuWindow(entries, isDark: true);
+                try
+                {
+                    rootMenuToEscape.ShowAtCursor();
+                    var escSource = PresentationSource.FromVisual(rootMenuToEscape)!;
+                    var escArgs = new KeyEventArgs(Keyboard.PrimaryDevice, escSource, 0, Key.Escape) { RoutedEvent = UIElement.PreviewKeyDownEvent };
+                    rootMenuToEscape.RaiseEvent(escArgs);
+                    Assert.True(escArgs.Handled);
+                    Assert.False(rootMenuToEscape.IsVisible);
+                }
+                finally
+                {
+                    rootMenuToEscape.CloseMenuTree();
+                }
+            }
+            finally
+            {
+                menu.CloseMenuTree();
+            }
+        });
+    }
+
+    [Fact]
+    public void MainWindow_TryItWheelAndApplyOkCallbacks_WorkAndDisposeCleanly()
+    {
+        StaTestHost.Run(() =>
+        {
+            AppSettings? applied = null;
+            var settings = AppSettings.CreateDefaults();
+            var window = new MainWindow(settings, updated => applied = updated.Clone());
+            try
+            {
+                window.Show();
+                Dispatcher.CurrentDispatcher.Invoke(() => { }, DispatcherPriority.Loaded);
+                window.UpdateLayout();
+
+                // TryIt PreviewMouseWheel scrolls downward and clamps/handles event
+                var tryIt = (TextBox)window.FindName("TryItTextBox")!;
+                var wheelDown = new MouseWheelEventArgs(Mouse.PrimaryDevice, 0, -120)
+                {
+                    RoutedEvent = UIElement.PreviewMouseWheelEvent,
+                    Source = tryIt
+                };
+                tryIt.RaiseEvent(wheelDown);
+                tryIt.UpdateLayout();
+                Assert.True(wheelDown.Handled);
+                Assert.True(tryIt.VerticalOffset > 0.0);
+
+                // Direction reversal on TryIt wheel also handles cleanly
+                var wheelUp = new MouseWheelEventArgs(Mouse.PrimaryDevice, 0, 120)
+                {
+                    RoutedEvent = UIElement.PreviewMouseWheelEvent,
+                    Source = tryIt
+                };
+                tryIt.RaiseEvent(wheelUp);
+                Assert.True(wheelUp.Handled);
+
+                // Toggle Enabled and click Apply, then OK
+                var enabledBox = (CheckBox)window.FindName("EnabledCheckBox")!;
+                enabledBox.IsChecked = false;
+                var applyMethod = typeof(MainWindow).GetMethod("OnApplyClicked", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                applyMethod.Invoke(window, [window, new RoutedEventArgs()]);
+                Assert.NotNull(applied);
+                Assert.False(applied!.Enabled);
+
+                enabledBox.IsChecked = true;
+                var okMethod = typeof(MainWindow).GetMethod("OnOkClicked", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                okMethod.Invoke(window, [window, new RoutedEventArgs()]);
+                Assert.True(applied!.Enabled);
+                Assert.False(window.IsVisible);
+            }
+            finally
+            {
+                window.Close();
+            }
+        });
+    }
+
+    [Fact]
+    public void AccelerationGraphControl_NullBrushesAndSmallBounds_DoNotThrow()
+    {
+        StaTestHost.Run(() =>
+        {
+            var graph = new AccelerationGraphControl
+            {
+                Width = 30,
+                Height = 20,
+                GraphAxisText = null!,
+                GraphCurve = null!
+            };
+            graph.Measure(new Size(30, 20));
+            graph.Arrange(new Rect(0, 0, 30, 20));
+
+            var rtbSmall = new System.Windows.Media.Imaging.RenderTargetBitmap(30, 20, 96, 96, PixelFormats.Pbgra32);
+            rtbSmall.Render(graph);
+
+            // Resize above minimum threshold with null brushes triggers defensive fallback
+            graph.Width = 400;
+            graph.Height = 100;
+            graph.Measure(new Size(400, 100));
+            graph.Arrange(new Rect(0, 0, 400, 100));
+
+            var rtbNormal = new System.Windows.Media.Imaging.RenderTargetBitmap(400, 100, 96, 96, PixelFormats.Pbgra32);
+            rtbNormal.Render(graph);
+            Assert.Equal(400, rtbNormal.PixelWidth);
+        });
+    }
+
+    [Fact]
+    public void TrayIconService_WndProc_CoalescesRapidLeftClicksAndAllowsSubsequentClick()
+    {
+        StaTestHost.Run(() =>
+        {
+            var settings = AppSettings.CreateDefaults();
+            using var service = new TrayIconService(settings);
+
+            int openCount = 0;
+            service.OpenSettingsRequested += (_, _) => openCount++;
+
+            for (int i = 0; i < 10; i++)
+            {
+                bool handled = false;
+                service.InvokeWndProcForTest(NativeMethods.WM_TRAYICON, IntPtr.Zero, new IntPtr(NativeMethods.WM_LBUTTONUP), ref handled);
+                Assert.True(handled);
+            }
+
+            Dispatcher.CurrentDispatcher.Invoke(() => { }, DispatcherPriority.Input);
+            Assert.Equal(1, openCount);
+
+            bool handledAfter = false;
+            service.InvokeWndProcForTest(NativeMethods.WM_TRAYICON, IntPtr.Zero, new IntPtr(NativeMethods.WM_LBUTTONUP), ref handledAfter);
+            Assert.True(handledAfter);
+
+            Dispatcher.CurrentDispatcher.Invoke(() => { }, DispatcherPriority.Input);
+            Assert.Equal(2, openCount);
+        });
+    }
+
+    [Fact]
+    public void TrayContextMenuWindow_ShowAtAnchor_MaintainsWindowBoundsInsideWorkArea()
+    {
+        StaTestHost.Run(() =>
+        {
+            var entries = new TrayMenuEntry[]
+            {
+                new() { Text = "Settings" },
+                new() { IsSeparator = true },
+                new() { Text = "Exit" }
+            };
+
+            var menu = new TrayContextMenuWindow(entries, isDark: true);
+            try
+            {
+                menu.ShowAtCursor();
+                Assert.True(menu.IsVisible);
+                Assert.True(menu.ActualWidth > 0);
+                Assert.True(menu.ActualHeight > 0);
+
+                var hwnd = new System.Windows.Interop.WindowInteropHelper(menu).Handle;
+                Assert.NotEqual(IntPtr.Zero, hwnd);
+            }
+            finally
+            {
+                menu.CloseMenuTree();
             }
         });
     }

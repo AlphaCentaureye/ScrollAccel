@@ -22,7 +22,7 @@ internal sealed class TrayMenuEntry
     public bool HasSubmenu => SubmenuItems is { Count: > 0 };
 }
 
-public partial class TrayContextMenuWindow : Window
+internal partial class TrayContextMenuWindow : Window
 {
     private sealed record MenuRowVisual(
         Border RowBorder,
@@ -103,16 +103,36 @@ public partial class TrayContextMenuWindow : Window
     {
         WindowStartupLocation = WindowStartupLocation.Manual;
         IntPtr hwnd = new WindowInteropHelper(this).EnsureHandle();
+        bool completed = false;
+        try
+        {
+            Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            PositionWithinMonitorWorkArea(hwnd, screenAnchorPx, parentRectPx, DesiredSize.Width, DesiredSize.Height);
 
-        Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
-        PositionWithinMonitorWorkArea(hwnd, screenAnchorPx, parentRectPx, DesiredSize.Width, DesiredSize.Height);
-
-        Show();
-        UpdateLayout();
-        PositionWithinMonitorWorkArea(hwnd, screenAnchorPx, parentRectPx, ActualWidth, ActualHeight);
-        if (hwnd != IntPtr.Zero)
-            _ = NativeMethods.SetForegroundWindow(hwnd);
-        Activate();
+            Show();
+            UpdateLayout();
+            PositionWithinMonitorWorkArea(hwnd, screenAnchorPx, parentRectPx, ActualWidth, ActualHeight);
+            if (hwnd != IntPtr.Zero)
+                _ = NativeMethods.SetForegroundWindow(hwnd);
+            Activate();
+            completed = true;
+        }
+        finally
+        {
+            if (!completed)
+            {
+                try
+                {
+                    Close();
+                }
+#pragma warning disable CA1031 // Best-effort cleanup if ShowAtAnchor fails partway through
+                catch
+                {
+                    // Ignore secondary close errors during failure unwinding
+                }
+#pragma warning restore CA1031
+            }
+        }
     }
 
     protected override void OnSourceInitialized(EventArgs e)
@@ -193,6 +213,14 @@ public partial class TrayContextMenuWindow : Window
         var child = _childSubmenu;
         _childSubmenu = null;
         child.CloseSubtree();
+
+        if (!_isClosingTree && IsVisible)
+        {
+            IntPtr hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd != IntPtr.Zero)
+                _ = NativeMethods.SetForegroundWindow(hwnd);
+            Activate();
+        }
     }
 
     private void ApplyPalette()
@@ -322,9 +350,15 @@ public partial class TrayContextMenuWindow : Window
             return;
 
         if (_pendingSubmenuRow is not null && _pendingSubmenuRow.Entry.HasSubmenu)
+        {
             OpenSubmenuForRow(_pendingSubmenuRow);
+        }
         else
+        {
             CloseChildSubmenuOnly();
+            if (!IsMouseOver)
+                SetHighlightedIndex(-1);
+        }
     }
 
     private void InvokeRow(MenuRowVisual row)
@@ -370,7 +404,10 @@ public partial class TrayContextMenuWindow : Window
         _openingSubmenu = true;
         try
         {
-            _childSubmenu = new TrayContextMenuWindow(row.Entry.SubmenuItems, _isDark, parentMenu: this);
+            _childSubmenu = new TrayContextMenuWindow(row.Entry.SubmenuItems, _isDark, parentMenu: this)
+            {
+                Owner = this
+            };
             _childSubmenu.ShowAtAnchor(anchorPx, parentRectPx);
         }
         finally
@@ -378,6 +415,10 @@ public partial class TrayContextMenuWindow : Window
             _openingSubmenu = false;
         }
     }
+
+    internal TrayContextMenuWindow? ChildSubmenuForTest => _childSubmenu;
+
+    internal void CloseChildSubmenuForTest() => CloseChildSubmenuOnly();
 
     private void SelectFirstItem()
     {
@@ -424,14 +465,9 @@ public partial class TrayContextMenuWindow : Window
             case Key.Escape:
                 e.Handled = true;
                 if (_parentMenu is not null)
-                {
                     _parentMenu.CloseChildSubmenuOnly();
-                    _parentMenu.Activate();
-                }
                 else
-                {
                     CloseMenuTree();
-                }
                 break;
 
             case Key.Down:
@@ -463,7 +499,6 @@ public partial class TrayContextMenuWindow : Window
                 {
                     e.Handled = true;
                     _parentMenu.CloseChildSubmenuOnly();
-                    _parentMenu.Activate();
                 }
                 break;
 
@@ -524,23 +559,6 @@ public partial class TrayContextMenuWindow : Window
             CbSize = (uint)System.Runtime.InteropServices.Marshal.SizeOf<NativeMethods.MONITORINFO>()
         };
 
-        NativeMethods.RECT workAreaPx;
-        if (hMonitor != IntPtr.Zero && NativeMethods.GetMonitorInfoW(hMonitor, ref mi))
-        {
-            workAreaPx = mi.RcWork;
-        }
-        else
-        {
-            Rect fallbackWork = SystemParameters.WorkArea;
-            workAreaPx = new NativeMethods.RECT
-            {
-                Left = (int)Math.Round(fallbackWork.Left),
-                Top = (int)Math.Round(fallbackWork.Top),
-                Right = (int)Math.Round(fallbackWork.Right),
-                Bottom = (int)Math.Round(fallbackWork.Bottom)
-            };
-        }
-
         double scale = 1.0;
         if (hMonitor != IntPtr.Zero &&
             NativeMethods.GetDpiForMonitor(hMonitor, NativeMethods.MDT_EFFECTIVE_DPI, out uint dpiX, out _) == 0 &&
@@ -555,16 +573,27 @@ public partial class TrayContextMenuWindow : Window
                 scale = source.CompositionTarget.TransformToDevice.M11;
         }
 
+        NativeMethods.RECT workAreaPx;
+        if (hMonitor != IntPtr.Zero && NativeMethods.GetMonitorInfoW(hMonitor, ref mi))
+        {
+            workAreaPx = mi.RcWork;
+        }
+        else
+        {
+            Rect fallbackWork = SystemParameters.WorkArea;
+            workAreaPx = new NativeMethods.RECT
+            {
+                Left = (int)Math.Round(fallbackWork.Left * scale),
+                Top = (int)Math.Round(fallbackWork.Top * scale),
+                Right = (int)Math.Round(fallbackWork.Right * scale),
+                Bottom = (int)Math.Round(fallbackWork.Bottom * scale)
+            };
+        }
+
         int widthPx = Math.Max(1, (int)Math.Ceiling(widthDip * scale));
         int heightPx = Math.Max(1, (int)Math.Ceiling(heightDip * scale));
 
         var (leftPx, topPx) = ComputePositionPx(screenAnchorPx, parentRectPx, workAreaPx, widthPx, heightPx, scale);
-
-        var currentSource = PresentationSource.FromVisual(this);
-        Matrix fromDevice = currentSource?.CompositionTarget?.TransformFromDevice ?? Matrix.Identity;
-        Point dipPos = fromDevice.Transform(new Point(leftPx, topPx));
-        Left = dipPos.X;
-        Top = dipPos.Y;
 
         if (hwnd != IntPtr.Zero)
         {
@@ -576,6 +605,14 @@ public partial class TrayContextMenuWindow : Window
                 0,
                 0,
                 NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOZORDER | NativeMethods.SWP_NOACTIVATE);
+        }
+        else
+        {
+            var currentSource = PresentationSource.FromVisual(this);
+            Matrix fromDevice = currentSource?.CompositionTarget?.TransformFromDevice ?? Matrix.Identity;
+            Point dipPos = fromDevice.Transform(new Point(leftPx, topPx));
+            Left = dipPos.X;
+            Top = dipPos.Y;
         }
     }
 

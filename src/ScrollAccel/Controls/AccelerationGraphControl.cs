@@ -5,7 +5,7 @@ using ScrollAccel.Services;
 
 namespace ScrollAccel.Controls;
 
-public sealed class AccelerationGraphControl : FrameworkElement
+internal sealed class AccelerationGraphControl : FrameworkElement
 {
     public static readonly DependencyProperty AccelerationCurveProperty = DependencyProperty.Register(
         nameof(AccelerationCurve), typeof(double), typeof(AccelerationGraphControl),
@@ -146,8 +146,16 @@ public sealed class AccelerationGraphControl : FrameworkElement
         double h = ActualHeight;
         if (w < 40 || h < 30) return;
 
-        var borderPen = GetOrCreatePen(GraphBorder, ref _cachedBorderBrush, ref _cachedBorderPen, 1.0, dashed: false, rounded: false);
-        drawingContext.DrawRectangle(GraphBackground, borderPen, new Rect(0.5, 0.5, w - 1.0, h - 1.0));
+        var backgroundBrush = GraphBackground ?? Brushes.Transparent;
+        var borderBrush = GraphBorder ?? Brushes.Gray;
+        var gridBrush = GraphGrid ?? Brushes.DarkGray;
+        var axisTextBrush = GraphAxisText ?? Brushes.Gray;
+        var curveBrush = GraphCurve ?? Brushes.DodgerBlue;
+        var thresholdBrush = GraphThresholdLine ?? Brushes.Gray;
+        var dotBrush = GraphDot ?? Brushes.Gray;
+
+        var borderPen = GetOrCreatePen(borderBrush, ref _cachedBorderBrush, ref _cachedBorderPen, 1.0, dashed: false, rounded: false);
+        drawingContext.DrawRectangle(backgroundBrush, borderPen, new Rect(0.5, 0.5, w - 1.0, h - 1.0));
 
         const double padLeft = 42.0;
         const double padRight = 14.0;
@@ -161,11 +169,11 @@ public sealed class AccelerationGraphControl : FrameworkElement
         double accelCurve = double.IsFinite(AccelerationCurve) ? AccelerationCurve : 2.10;
         double maxAccel = double.IsFinite(MaxAcceleration) ? MaxAcceleration : 6.0;
 
-        var gridPen = GetOrCreatePen(GraphGrid, ref _cachedGridBrush, ref _cachedGridPen, 1.0, dashed: false, rounded: false);
+        var gridPen = GetOrCreatePen(gridBrush, ref _cachedGridBrush, ref _cachedGridPen, 1.0, dashed: false, rounded: false);
         double dpiScale = VisualTreeHelper.GetDpi(this).PixelsPerDip;
         if (dpiScale <= 0.0 || !double.IsFinite(dpiScale))
             dpiScale = 1.0;
-        EnsureAxisTextCache(GraphAxisText, dpiScale);
+        EnsureAxisTextCache(axisTextBrush, dpiScale);
 
         // Horizontal Y-axis gridlines & labels: 12x, 6x, 1x
         for (int i = 0; i < YTicks.Length; i++)
@@ -179,7 +187,7 @@ public sealed class AccelerationGraphControl : FrameworkElement
 
         // Vertical dashed threshold guideline
         double threshX = SnapToPixelCenter(MapX(speedThreshold, padLeft, plotW), dpiScale);
-        var dashedPen = GetOrCreatePen(GraphThresholdLine, ref _cachedThresholdBrush, ref _cachedDashedPen, 1.0, dashed: true, rounded: false);
+        var dashedPen = GetOrCreatePen(thresholdBrush, ref _cachedThresholdBrush, ref _cachedDashedPen, 1.0, dashed: true, rounded: false);
         drawingContext.DrawLine(dashedPen, new Point(threshX, padTop), new Point(threshX, padTop + plotH));
 
         // Bottom X-axis labels: 0, 5, 10, 15 clicks/s
@@ -201,12 +209,12 @@ public sealed class AccelerationGraphControl : FrameworkElement
 
         // Smooth acceleration curve from 0 to ReferenceMaxSpeedClicksPerSec
         StreamGeometry geometry = GetOrCreateCurveGeometry(padLeft, padTop, plotW, plotH, speedThreshold, accelCurve, maxAccel);
-        var curvePen = GetOrCreatePen(GraphCurve, ref _cachedCurveBrush, ref _cachedCurvePen, 2.0, dashed: false, rounded: true);
+        var curvePen = GetOrCreatePen(curveBrush, ref _cachedCurveBrush, ref _cachedCurvePen, 2.0, dashed: false, rounded: true);
         drawingContext.DrawGeometry(null, curvePen, geometry);
 
         // Threshold dot on curve at (SpeedThreshold, 1x)
         double dotY = MapY(1.0, padTop, plotH);
-        drawingContext.DrawEllipse(GraphDot, null, new Point(threshX, dotY), 2.8, 2.8);
+        drawingContext.DrawEllipse(dotBrush, null, new Point(threshX, dotY), 2.8, 2.8);
     }
 
     private static double SnapToPixelCenter(double dipCoord, double dpiScale) =>

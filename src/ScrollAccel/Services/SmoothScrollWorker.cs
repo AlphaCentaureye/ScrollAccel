@@ -3,7 +3,7 @@ using System.Runtime.InteropServices;
 
 namespace ScrollAccel.Services;
 
-public sealed class SmoothScrollWorker : IDisposable
+internal sealed class SmoothScrollWorker : IDisposable
 {
     private const int MaxActiveImpulses = 32;
     private const int GlideFrameIntervalMs = 10;
@@ -138,6 +138,15 @@ public sealed class SmoothScrollWorker : IDisposable
             ClearImpulsesLocked();
             _directRemainder = 0;
             _pendingDirectDelta = 0;
+        }
+    }
+
+    internal bool IsIdleForTest
+    {
+        get
+        {
+            lock (_lock)
+                return _activeImpulseCount == 0 && _pendingDirectDelta == 0;
         }
     }
 

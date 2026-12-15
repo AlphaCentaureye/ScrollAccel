@@ -1,5 +1,8 @@
 using System.Diagnostics;
 using System.IO;
+using System.Security;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Windows;
 using System.Windows.Threading;
 using Microsoft.Win32;
@@ -9,7 +12,7 @@ using ScrollAccel.Tray;
 
 namespace ScrollAccel;
 
-public sealed partial class App : Application, IDisposable
+internal sealed partial class App : Application, IDisposable
 {
     private const string InstanceMutexName = @"Local\ScrollAccel.SingleInstance.Mutex";
     private const string ActivateEventName = @"Local\ScrollAccel.ShowSettings.Event";
@@ -39,87 +42,167 @@ public sealed partial class App : Application, IDisposable
         base.OnStartup(e);
 
         bool createdNew;
-        try
+        if (!TryAcquireSingleInstanceSyncObjects(
+                InstanceMutexName,
+                ActivateEventName,
+                out _instanceMutex,
+                out _activateEvent,
+                out createdNew))
         {
-            _instanceMutex = new Mutex(initiallyOwned: true, InstanceMutexName, out createdNew);
-            _ownsMutex = createdNew;
-            _activateEvent = new EventWaitHandle(initialState: false, EventResetMode.AutoReset, ActivateEventName);
-        }
-        catch (Exception ex) when (ex is UnauthorizedAccessException or WaitHandleCannotBeOpenedException or IOException)
-        {
-            ReleaseInstanceSyncObjects();
             // Another instance in a higher-privileged context owns or conflicted on the kernel object; exit cleanly
             Shutdown(0);
             return;
         }
+        _ownsMutex = createdNew;
 
-        bool startInTray = e.Args.Any(arg =>
-            string.Equals(arg, "--tray", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(arg, "-tray", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(arg, "--minimized", StringComparison.OrdinalIgnoreCase));
+        bool startInTray = IsTrayStartupArgument(e.Args);
 
         if (!createdNew)
         {
             if (!startInTray)
-                _activateEvent.Set();
+                _activateEvent?.Set();
+            ReleaseInstanceSyncObjects();
             Shutdown(0);
             return;
         }
 
-        _activateWaitRegistration = ThreadPool.RegisterWaitForSingleObject(
-            _activateEvent,
-            static (state, _) =>
-            {
-                if (state is not App app || app._exiting)
-                    return;
-
-                long now = Stopwatch.GetTimestamp();
-                long prev = Volatile.Read(ref app._lastActivateSignalTicks);
-                if (prev != 0 && (now - prev) < app._activateDebounceTicks)
-                    return;
-
-                if (Interlocked.CompareExchange(ref app._lastActivateSignalTicks, now, prev) == prev)
-                    app.Dispatcher.BeginInvoke(app.ShowSettingsWindow);
-            },
-            this,
-            Timeout.Infinite,
-            executeOnlyOnce: false);
-
-        _currentSettings = SettingsStore.Load(SettingsStore.DefaultFilePath, out bool settingsFileExists);
-        if (!settingsFileExists)
+        try
         {
-            _currentSettings.LaunchAtStartup = StartupService.IsLaunchAtStartupEnabled();
+            _activateWaitRegistration = ThreadPool.RegisterWaitForSingleObject(
+                _activateEvent!,
+                static (state, _) =>
+                {
+                    if (state is not App app || app._exiting)
+                        return;
+
+                    long now = Stopwatch.GetTimestamp();
+                    long prev = Volatile.Read(ref app._lastActivateSignalTicks);
+                    if (prev != 0 && (now - prev) < app._activateDebounceTicks)
+                        return;
+
+                    if (Interlocked.CompareExchange(ref app._lastActivateSignalTicks, now, prev) == prev)
+                        app.Dispatcher.BeginInvoke(app.ShowSettingsWindow);
+                },
+                this,
+                Timeout.Infinite,
+                executeOnlyOnce: false);
+
+            _currentSettings = SettingsStore.Load(SettingsStore.DefaultFilePath, out bool settingsFileExists);
+            if (!settingsFileExists)
+            {
+                _currentSettings.LaunchAtStartup = StartupService.IsLaunchAtStartupEnabled();
+            }
+
+            ThemeManager.ApplyWpfTheme(_currentSettings.Theme);
+
+            _deviceClassifier = new DeviceClassifier(startRawInputListener: true, startActive: _currentSettings.Enabled);
+            _mouseHook = new MouseHookService(_currentSettings, _deviceClassifier);
+
+            _trayService = new TrayIconService(_currentSettings);
+            _trayService.OpenSettingsRequested += (_, _) => ShowSettingsWindow();
+            _trayService.ToggleSettingRequested += (_, args) => OnQuickToggleSetting(args.Mutator);
+            _trayService.ExitRequested += (_, _) => Shutdown(0);
+
+            // Apply startup/tray overflow preferences once NotifyIcon registration is created by Shell
+            Dispatcher.BeginInvoke(
+                DispatcherPriority.Background,
+                () =>
+                {
+                    if (_exiting || _hasAppliedRegistrySettings) return;
+                    if (_currentSettings.LaunchAtStartup)
+                        StartupService.SetLaunchAtStartup(true);
+                    StartupService.ApplyTrayOverflowPreference(_currentSettings.HideIconInTrayOverflow);
+                    _lastAppliedStartup = _currentSettings.LaunchAtStartup;
+                    _lastAppliedHideOverflow = _currentSettings.HideIconInTrayOverflow;
+                    _hasAppliedRegistrySettings = true;
+                });
+
+            SystemEvents.UserPreferenceChanged += OnSystemPreferenceChanged;
+            SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+            SessionEnding += OnSessionEnding;
+
+            if (!startInTray)
+            {
+                ShowSettingsWindow();
+            }
         }
-
-        ThemeManager.ApplyWpfTheme(_currentSettings.Theme);
-
-        _deviceClassifier = new DeviceClassifier(startRawInputListener: true, startActive: _currentSettings.Enabled);
-        _mouseHook = new MouseHookService(_currentSettings, _deviceClassifier);
-
-        _trayService = new TrayIconService(_currentSettings);
-        _trayService.OpenSettingsRequested += ShowSettingsWindow;
-        _trayService.ToggleSettingRequested += OnQuickToggleSetting;
-        _trayService.ExitRequested += () => Shutdown(0);
-
-        // Apply startup/tray overflow preferences once NotifyIcon registration is created by Shell
-        Dispatcher.BeginInvoke(
-            DispatcherPriority.Background,
-            () =>
-            {
-                if (_exiting || _hasAppliedRegistrySettings) return;
-                if (_currentSettings.LaunchAtStartup)
-                    StartupService.SetLaunchAtStartup(true);
-                StartupService.ApplyTrayOverflowPreference(_currentSettings.HideIconInTrayOverflow);
-                _lastAppliedStartup = _currentSettings.LaunchAtStartup;
-                _lastAppliedHideOverflow = _currentSettings.HideIconInTrayOverflow;
-                _hasAppliedRegistrySettings = true;
-            });
-
-        SystemEvents.UserPreferenceChanged += OnSystemPreferenceChanged;
-
-        if (!startInTray)
+        catch
         {
-            ShowSettingsWindow();
+            CleanupResources();
+            throw;
+        }
+    }
+
+    internal static bool IsTrayStartupArgument(string[]? args) =>
+        args is not null && args.Any(arg =>
+            string.Equals(arg, "--tray", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(arg, "-tray", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(arg, "--minimized", StringComparison.OrdinalIgnoreCase));
+
+    internal static bool TryAcquireSingleInstanceSyncObjects(
+        string mutexName,
+        string eventName,
+        out Mutex? mutex,
+        out EventWaitHandle? activateEvent,
+        out bool createdNew)
+    {
+        mutex = null;
+        activateEvent = null;
+        createdNew = false;
+
+        try
+        {
+            SecurityIdentifier? currentUser = null;
+            try
+            {
+                using var identity = WindowsIdentity.GetCurrent();
+                currentUser = identity.User;
+            }
+            catch (SecurityException)
+            {
+                // Fall back to default OS object security if token user query is restricted
+            }
+
+            if (currentUser is not null)
+            {
+                var eventSecurity = new EventWaitHandleSecurity();
+                eventSecurity.AddAccessRule(new EventWaitHandleAccessRule(
+                    currentUser,
+                    EventWaitHandleRights.FullControl,
+                    AccessControlType.Allow));
+
+                var mutexSecurity = new MutexSecurity();
+                mutexSecurity.AddAccessRule(new MutexAccessRule(
+                    currentUser,
+                    MutexRights.FullControl,
+                    AccessControlType.Allow));
+
+                // Create/open the activation event before acquiring the mutex so the primary instance
+                // always holds a valid handle before any secondary instance can observe !createdNew.
+                activateEvent = EventWaitHandleAcl.Create(
+                    initialState: false,
+                    EventResetMode.AutoReset,
+                    eventName,
+                    out _,
+                    eventSecurity);
+                mutex = MutexAcl.Create(initiallyOwned: true, mutexName, out createdNew, mutexSecurity);
+            }
+            else
+            {
+                activateEvent = new EventWaitHandle(initialState: false, EventResetMode.AutoReset, eventName);
+                mutex = new Mutex(initiallyOwned: true, mutexName, out createdNew);
+            }
+
+            return true;
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or WaitHandleCannotBeOpenedException or IOException or SecurityException)
+        {
+            activateEvent?.Dispose();
+            activateEvent = null;
+            mutex?.Dispose();
+            mutex = null;
+            createdNew = false;
+            return false;
         }
     }
 
@@ -171,7 +254,7 @@ public sealed partial class App : Application, IDisposable
         {
             SettingsStore.Save(_currentSettings);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or SecurityException)
         {
             // Best-effort save shouldn't crash the tray application
         }
@@ -195,15 +278,35 @@ public sealed partial class App : Application, IDisposable
         _trayService?.UpdateState(_currentSettings);
     }
 
-    private void OnInputObserved(ScrollInputObservation observation)
+    private void OnInputObserved(object? sender, ScrollInputObservationEventArgs e)
     {
         if (_exiting)
             return;
-        Volatile.Read(ref _settingsWindow)?.UpdateLastInput(observation);
+        Volatile.Read(ref _settingsWindow)?.UpdateLastInput(e.Observation);
+    }
+
+    private void OnDisplaySettingsChanged(object? sender, EventArgs e)
+    {
+        if (_exiting || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+            return;
+
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (_exiting) return;
+            _trayService?.RefreshDpi();
+        });
+    }
+
+    private void OnSessionEnding(object? sender, SessionEndingCancelEventArgs e)
+    {
+        CleanupResources();
     }
 
     private void OnSystemPreferenceChanged(object sender, UserPreferenceChangedEventArgs e)
     {
+        if (_exiting || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+            return;
+
         if (e.Category is UserPreferenceCategory.General or UserPreferenceCategory.Mouse or UserPreferenceCategory.Color or UserPreferenceCategory.VisualStyle)
         {
             Dispatcher.BeginInvoke(() =>
@@ -238,19 +341,48 @@ public sealed partial class App : Application, IDisposable
 
         _exiting = true;
         SystemEvents.UserPreferenceChanged -= OnSystemPreferenceChanged;
+        SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+        SessionEnding -= OnSessionEnding;
 
         if (_activateWaitRegistration is not null)
         {
-            using var waitUnregistered = new ManualResetEvent(false);
-            if (_activateWaitRegistration.Unregister(waitUnregistered))
-                waitUnregistered.WaitOne(250);
+            ManualResetEvent? waitUnregistered = new(false);
+            try
+            {
+                if (!_activateWaitRegistration.Unregister(waitUnregistered) || waitUnregistered.WaitOne(250))
+                    waitUnregistered.Dispose();
+                waitUnregistered = null;
+            }
+            finally
+            {
+                waitUnregistered?.Dispose();
+            }
             _activateWaitRegistration = null;
         }
 
         // Tear down tray icon, mouse hook, and raw input before releasing the single-instance mutex
         // so a restarted instance cannot overlap hooks, Raw Input registration, or tray icons.
-        _trayService?.Dispose();
+        var tray = _trayService;
         _trayService = null;
+        if (tray is not null)
+        {
+            if (Dispatcher.CheckAccess())
+            {
+                tray.Dispose();
+            }
+            else if (!Dispatcher.HasShutdownStarted && !Dispatcher.HasShutdownFinished)
+            {
+                try
+                {
+                    Dispatcher.Invoke(tray.Dispose);
+                }
+                catch (Exception ex) when (ex is TaskCanceledException or OperationCanceledException or InvalidOperationException)
+                {
+                    // Dispatcher shut down before tray disposal could marshal onto the UI thread
+                }
+            }
+        }
+
         _mouseHook?.Dispose();
         _mouseHook = null;
         _deviceClassifier?.Dispose();

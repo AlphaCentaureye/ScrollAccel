@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
 using ScrollAccel.Models;
 using ScrollAccel.Services;
 using Xunit;
@@ -36,6 +38,33 @@ public sealed class MouseHookServiceTests
     }
 
     [Fact]
+    public void ShouldPassThroughForUipi_HonorsWheelRoutingAndModes()
+    {
+        Assert.True(MouseHookService.ShouldPassThroughForUipi(false, true, NativeMethods.MOUSEWHEEL_ROUTING_MOUSE_POS, TestInputMode.ForceExternalMouse, false));
+        Assert.True(MouseHookService.ShouldPassThroughForUipi(true, false, NativeMethods.MOUSEWHEEL_ROUTING_FOCUS, TestInputMode.ForceExternalMouse, false));
+        Assert.False(MouseHookService.ShouldPassThroughForUipi(true, false, NativeMethods.MOUSEWHEEL_ROUTING_MOUSE_POS, TestInputMode.ForceExternalMouse, false));
+        Assert.True(MouseHookService.ShouldPassThroughForUipi(true, false, NativeMethods.MOUSEWHEEL_ROUTING_MOUSE_POS, TestInputMode.AutoDetect, true));
+        Assert.False(MouseHookService.ShouldPassThroughForUipi(true, false, NativeMethods.MOUSEWHEEL_ROUTING_MOUSE_POS, TestInputMode.AutoDetect, false));
+    }
+
+    [Fact]
+    public unsafe void NativeMethods_StructLayouts_MatchWin32X64Sizes()
+    {
+        Assert.Equal(8, sizeof(NativeMethods.POINT));
+        Assert.Equal(16, sizeof(NativeMethods.RECT));
+        Assert.Equal(40, sizeof(NativeMethods.MONITORINFO));
+        Assert.Equal(32, sizeof(NativeMethods.MSLLHOOKSTRUCT));
+        Assert.Equal(32, sizeof(NativeMethods.MOUSEINPUT));
+        Assert.Equal(40, sizeof(NativeMethods.INPUT));
+        Assert.Equal(16, sizeof(NativeMethods.RAWINPUTDEVICE));
+        Assert.Equal(24, sizeof(NativeMethods.RAWINPUTHEADER));
+        Assert.Equal(32, sizeof(NativeMethods.RID_DEVICE_INFO));
+        Assert.Equal(48, sizeof(NativeMethods.MSG));
+        Assert.Equal(80, sizeof(NativeMethods.WNDCLASSEXW));
+        Assert.Equal(976, sizeof(NativeMethods.NOTIFYICONDATAW));
+    }
+
+    [Fact]
     public void ConstructorAndDispose_RapidLifecycle_DoesNotThrow()
     {
         using var classifier = new DeviceClassifier(startRawInputListener: false, startActive: false);
@@ -69,11 +98,126 @@ public sealed class MouseHookServiceTests
             LinesPerWheelTick = 500.0
         };
         hook.UpdateSettings(updated);
+        Assert.True(SpinWait.SpinUntil(() => hook.IsHookActive, 1000));
         hook.RefreshSystemWheelScrollLines();
 
         var disabled = updated.Clone();
         disabled.Enabled = false;
         hook.UpdateSettings(disabled);
+        Assert.True(SpinWait.SpinUntil(() => !hook.IsHookActive, 1000));
+    }
+
+    [Fact]
+    public unsafe void InvokeHookForTest_FiltersInjectedZeroAndProcessesWheelTicks()
+    {
+        using var classifier = new DeviceClassifier(startRawInputListener: false, startActive: true);
+        int injectedTotal = 0;
+        var settings = new AppSettings
+        {
+            Enabled = true,
+            EnableSmoothMomentum = false,
+            GlideDurationMs = 0,
+            LinesPerWheelTick = 1.0,
+            TestInputMode = TestInputMode.ForceExternalMouse,
+            IgnoreTrackpads = true
+        };
+
+        using var hook = new MouseHookService(
+            settings,
+            classifier,
+            delta => Interlocked.Add(ref injectedTotal, delta),
+            startHookThread: false);
+        hook.SetMouseWheelRoutingForTest(NativeMethods.MOUSEWHEEL_ROUTING_MOUSE_POS);
+
+        var observed = new List<ScrollInputObservation>();
+        using var observedSignal = new ManualResetEventSlim(false);
+        hook.InputObserved += (_, e) =>
+        {
+            lock (observed)
+                observed.Add(e.Observation);
+            observedSignal.Set();
+        };
+
+        // Pass-through cases: nCode < 0, non-wheel message, lParam == 0
+        Assert.Equal(IntPtr.Zero, hook.InvokeHookForTest(-1, NativeMethods.WM_MOUSEWHEEL, IntPtr.Zero));
+        Assert.Equal(IntPtr.Zero, hook.InvokeHookForTest(0, 0x0200, IntPtr.Zero));
+        Assert.Equal(IntPtr.Zero, hook.InvokeHookForTest(0, NativeMethods.WM_MOUSEWHEEL, IntPtr.Zero));
+
+        // Self-injected tag and LLMHF_INJECTED must pass through untouched
+        var selfInjected = new NativeMethods.MSLLHOOKSTRUCT
+        {
+            MouseData = unchecked((uint)(120 << 16)),
+            DwExtraInfo = NativeMethods.InjectedEventTag
+        };
+        Assert.Equal(IntPtr.Zero, hook.InvokeHookForTest(0, NativeMethods.WM_MOUSEWHEEL, (IntPtr)(&selfInjected)));
+
+        var externalInjected = new NativeMethods.MSLLHOOKSTRUCT
+        {
+            MouseData = unchecked((uint)(120 << 16)),
+            Flags = NativeMethods.LLMHF_INJECTED
+        };
+        Assert.Equal(IntPtr.Zero, hook.InvokeHookForTest(0, NativeMethods.WM_MOUSEWHEEL, (IntPtr)(&externalInjected)));
+
+        // Zero delta passes through
+        var zeroDelta = new NativeMethods.MSLLHOOKSTRUCT { MouseData = 0 };
+        Assert.Equal(IntPtr.Zero, hook.InvokeHookForTest(0, NativeMethods.WM_MOUSEWHEEL, (IntPtr)(&zeroDelta)));
+
+        // Valid external mouse tick at off-screen / empty point (WindowFromPoint == 0 -> accessible) is consumed
+        var validTick = new NativeMethods.MSLLHOOKSTRUCT
+        {
+            Pt = new NativeMethods.POINT { X = -99999, Y = -99999 },
+            MouseData = unchecked((uint)(120 << 16))
+        };
+        IntPtr hookResult = hook.InvokeHookForTest(0, NativeMethods.WM_MOUSEWHEEL, (IntPtr)(&validTick));
+        Assert.Equal((IntPtr)1, hookResult);
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref injectedTotal) != 0, 3000));
+        Assert.True(observedSignal.Wait(5000));
+
+        // ForceTrackpad + IgnoreTrackpads passes through and records IsIgnored
+        settings.TestInputMode = TestInputMode.ForceTrackpad;
+        hook.UpdateSettings(settings);
+        IntPtr trackpadResult = hook.InvokeHookForTest(0, NativeMethods.WM_MOUSEWHEEL, (IntPtr)(&validTick));
+        Assert.Equal(IntPtr.Zero, trackpadResult);
+        Assert.True(SpinWait.SpinUntil(() =>
+        {
+            lock (observed)
+                return observed.Count >= 2;
+        }, 5000));
+
+        lock (observed)
+        {
+            Assert.Contains(observed, o => !o.IsTrackpad && !o.IsIgnored);
+            Assert.Contains(observed, o => o.IsTrackpad && o.IsIgnored);
+        }
+    }
+
+    [Fact]
+    public void PidAccessCache_HandlesExpiryEvictionAndNegativeClockSkew()
+    {
+        using var classifier = new DeviceClassifier(startRawInputListener: false, startActive: false);
+        var settings = AppSettings.CreateDefaults();
+        settings.Enabled = false;
+        using var hook = new MouseHookService(settings, classifier, _ => { }, startHookThread: false);
+
+        long t0 = 100 * Stopwatch.Frequency;
+        hook.SeedPidCacheForTest(1001, t0, accessible: false);
+
+        Assert.True(hook.TryGetPidCacheForTest(1001, t0 + Stopwatch.Frequency, out bool accWithinTtl));
+        Assert.False(accWithinTtl);
+
+        // Negative clock delta (now < cachedTicks) must NOT be treated as a cache hit
+        Assert.False(hook.TryGetPidCacheForTest(1001, t0 - Stopwatch.Frequency, out _));
+
+        // Beyond 2000ms TTL expires
+        Assert.False(hook.TryGetPidCacheForTest(1001, t0 + (3 * Stopwatch.Frequency), out _));
+
+        // Capacity (8 slots): adding 8 more fresh entries evicts oldest once full
+        for (uint pid = 2000; pid < 2008; pid++)
+            hook.SeedPidCacheForTest(pid, t0 + (4 * Stopwatch.Frequency), accessible: true);
+
+        hook.SeedPidCacheForTest(2008, t0 + (4 * Stopwatch.Frequency), accessible: true);
+        Assert.True(hook.TryGetPidCacheForTest(2008, t0 + (4 * Stopwatch.Frequency) + 100, out bool accLatest));
+        Assert.True(accLatest);
     }
 
     [Fact]
@@ -83,7 +227,7 @@ public sealed class MouseHookServiceTests
         var settings = AppSettings.CreateDefaults();
         settings.Enabled = false;
 
-        var hook = new MouseHookService(settings, classifier);
+        using var hook = new MouseHookService(settings, classifier);
         Parallel.For(0, 4, _ => hook.Dispose());
 
         // Must not throw after disposal
@@ -102,5 +246,35 @@ public sealed class MouseHookServiceTests
 
         using var hook = new MouseHookService(settings, classifier);
         Assert.Throws<ArgumentNullException>(() => hook.UpdateSettings(null!));
+    }
+
+    [Fact]
+    public void UpdateSettings_ConcurrentToggles_NeverDesyncsHookAndClassifierState()
+    {
+        using var classifier = new DeviceClassifier(startRawInputListener: true, startActive: false);
+        var initial = AppSettings.CreateDefaults();
+        initial.Enabled = false;
+
+        using var hook = new MouseHookService(initial, classifier);
+
+        Parallel.For(0, 6, workerId =>
+        {
+            for (int i = 0; i < 40; i++)
+            {
+                var next = AppSettings.CreateDefaults();
+                next.Enabled = ((workerId + i) & 1) == 0;
+                hook.UpdateSettings(next);
+            }
+        });
+
+        var finalOff = AppSettings.CreateDefaults();
+        finalOff.Enabled = false;
+        hook.UpdateSettings(finalOff);
+        Assert.True(SpinWait.SpinUntil(() => !hook.IsHookActive && !classifier.IsRawInputRegisteredForTest, 2000));
+
+        var finalOn = AppSettings.CreateDefaults();
+        finalOn.Enabled = true;
+        hook.UpdateSettings(finalOn);
+        Assert.True(SpinWait.SpinUntil(() => hook.IsHookActive && classifier.IsRawInputRegisteredForTest, 2000));
     }
 }

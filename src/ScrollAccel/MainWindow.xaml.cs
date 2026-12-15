@@ -10,7 +10,7 @@ using ScrollAccel.Services;
 
 namespace ScrollAccel;
 
-public partial class MainWindow : Window
+internal partial class MainWindow : Window
 {
     private const int TryItLineCount = 200;
     private static readonly string TryItSampleText = BuildTryItSampleText();
@@ -30,6 +30,7 @@ public partial class MainWindow : Window
     private int _tryItScrollDirection;
     private TestInputMode _selectedTestInputMode;
     private AppThemeMode _selectedThemeMode;
+    private bool _hasCenteredAfterLoad;
 
     public MainWindow(AppSettings currentSettings, Action<AppSettings> applyCallback)
     {
@@ -37,12 +38,26 @@ public partial class MainWindow : Window
         ArgumentNullException.ThrowIfNull(applyCallback);
 
         _appliedSettings = currentSettings.Clone();
+        _appliedSettings.Normalize();
         _applyCallback = applyCallback;
         _applyPendingInputStatusAction = ApplyPendingInputStatus;
 
         InitializeComponent();
         PopulateTryItLines();
         LoadIntoControls(_appliedSettings);
+        Loaded += OnWindowLoaded;
+    }
+
+    private void OnWindowLoaded(object sender, RoutedEventArgs e)
+    {
+        Loaded -= OnWindowLoaded;
+        if (_hasCenteredAfterLoad || _isClosed)
+            return;
+
+        _hasCenteredAfterLoad = true;
+        IntPtr hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd != IntPtr.Zero)
+            CenterOnCursorMonitorWorkArea(hwnd);
     }
 
     protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
@@ -91,12 +106,37 @@ public partial class MainWindow : Window
         {
             CbSize = (uint)System.Runtime.InteropServices.Marshal.SizeOf<NativeMethods.MONITORINFO>()
         };
-        if (hMonitor == IntPtr.Zero || !NativeMethods.GetMonitorInfoW(hMonitor, ref mi))
-            return;
 
         double scale = 1.0;
-        if (NativeMethods.GetDpiForMonitor(hMonitor, NativeMethods.MDT_EFFECTIVE_DPI, out uint dpiX, out _) == 0 && dpiX > 0)
+        if (hMonitor != IntPtr.Zero &&
+            NativeMethods.GetDpiForMonitor(hMonitor, NativeMethods.MDT_EFFECTIVE_DPI, out uint dpiX, out _) == 0 &&
+            dpiX > 0)
+        {
             scale = dpiX / 96.0;
+        }
+        else
+        {
+            var source = PresentationSource.FromVisual(this);
+            if (source?.CompositionTarget is not null)
+                scale = source.CompositionTarget.TransformToDevice.M11;
+        }
+
+        NativeMethods.RECT workAreaPx;
+        if (hMonitor != IntPtr.Zero && NativeMethods.GetMonitorInfoW(hMonitor, ref mi))
+        {
+            workAreaPx = mi.RcWork;
+        }
+        else
+        {
+            Rect fallbackWork = SystemParameters.WorkArea;
+            workAreaPx = new NativeMethods.RECT
+            {
+                Left = (int)Math.Round(fallbackWork.Left * scale),
+                Top = (int)Math.Round(fallbackWork.Top * scale),
+                Right = (int)Math.Round(fallbackWork.Right * scale),
+                Bottom = (int)Math.Round(fallbackWork.Bottom * scale)
+            };
+        }
 
         double widthDip = ActualWidth > 0 ? ActualWidth : (double.IsFinite(Width) ? Width : 620.0);
         double heightDip = ActualHeight > 0 ? ActualHeight : DesiredSize.Height;
@@ -106,13 +146,13 @@ public partial class MainWindow : Window
             heightDip = DesiredSize.Height > 0 ? DesiredSize.Height : 640.0;
         }
 
-        int widthPx = (int)Math.Ceiling(widthDip * scale);
-        int heightPx = (int)Math.Ceiling(heightDip * scale);
-        int workW = mi.RcWork.Right - mi.RcWork.Left;
-        int workH = mi.RcWork.Bottom - mi.RcWork.Top;
+        int widthPx = Math.Max(1, (int)Math.Ceiling(widthDip * scale));
+        int heightPx = Math.Max(1, (int)Math.Ceiling(heightDip * scale));
+        int workW = workAreaPx.Right - workAreaPx.Left;
+        int workH = workAreaPx.Bottom - workAreaPx.Top;
 
-        int leftPx = mi.RcWork.Left + Math.Max(0, (workW - widthPx) / 2);
-        int topPx = mi.RcWork.Top + Math.Max(0, (workH - heightPx) / 2);
+        int leftPx = workAreaPx.Left + Math.Max(0, (workW - widthPx) / 2);
+        int topPx = workAreaPx.Top + Math.Max(0, (workH - heightPx) / 2);
 
         _ = NativeMethods.SetWindowPos(
             hwnd,
@@ -129,6 +169,7 @@ public partial class MainWindow : Window
         ArgumentNullException.ThrowIfNull(updated);
 
         updated.CopyTo(_appliedSettings);
+        _appliedSettings.Normalize();
         LoadIntoControls(_appliedSettings);
     }
 

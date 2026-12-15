@@ -4,7 +4,7 @@ using Microsoft.Win32;
 
 namespace ScrollAccel.Services;
 
-public static class StartupService
+internal static class StartupService
 {
     private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string NotifyIconSettingsPath = @"Control Panel\NotifyIconSettings";
@@ -15,12 +15,46 @@ public static class StartupService
         try
         {
             using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: false);
-            return key?.GetValue(AppValueName) is string value && !string.IsNullOrWhiteSpace(value);
+            return key?.GetValue(AppValueName) is string value && TryExtractRunExecutablePath(value, out _);
         }
         catch (Exception ex) when (ex is UnauthorizedAccessException or SecurityException or IOException or ObjectDisposedException)
         {
             return false;
         }
+    }
+
+    internal static bool TryExtractRunExecutablePath(string? commandLine, out string exePath)
+    {
+        exePath = string.Empty;
+        if (string.IsNullOrWhiteSpace(commandLine))
+            return false;
+
+        ReadOnlySpan<char> trimmed = commandLine.AsSpan().Trim();
+        ReadOnlySpan<char> candidate;
+        if (trimmed[0] == '"')
+        {
+            int closingQuote = trimmed[1..].IndexOf('"');
+            if (closingQuote <= 0)
+                return false;
+
+            ReadOnlySpan<char> trailing = trimmed[(closingQuote + 2)..];
+            if (!trailing.IsEmpty && !char.IsWhiteSpace(trailing[0]))
+                return false;
+
+            candidate = trimmed.Slice(1, closingQuote);
+        }
+        else
+        {
+            int firstSpace = trimmed.IndexOfAny([' ', '\t']);
+            candidate = firstSpace >= 0 ? trimmed[..firstSpace] : trimmed;
+        }
+
+        string pathStr = candidate.ToString();
+        if (!IsValidExecutablePath(pathStr))
+            return false;
+
+        exePath = pathStr;
+        return true;
     }
 
     public static void SetLaunchAtStartup(bool enable)
@@ -30,7 +64,8 @@ public static class StartupService
             if (enable)
             {
                 string? exePath = Environment.ProcessPath;
-                if (!IsValidExecutablePath(exePath))
+                if (!IsValidExecutablePath(exePath) ||
+                    string.Equals(Path.GetFileName(exePath), "dotnet.exe", StringComparison.OrdinalIgnoreCase))
                 {
                     return;
                 }
@@ -115,7 +150,20 @@ public static class StartupService
         }
 
         // Windows 11 NotifyIconSettings often stores KnownFolder GUID prefixes like "{...}\ScrollAccel.exe"
-        return string.Equals(Path.GetFileName(cleaned), exeName, StringComparison.OrdinalIgnoreCase);
+        return IsKnownFolderPrefixedPath(cleaned) &&
+               string.Equals(Path.GetFileName(cleaned), exeName, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsKnownFolderPrefixedPath(string path)
+    {
+        if (path.Length < 40 || path[0] != '{')
+            return false;
+
+        int closeBrace = path.IndexOf('}', StringComparison.Ordinal);
+        if (closeBrace <= 1 || closeBrace + 1 >= path.Length || path[closeBrace + 1] != '\\')
+            return false;
+
+        return Guid.TryParse(path.AsSpan(0, closeBrace + 1), out _);
     }
 
     public static void ApplyTrayOverflowPreference(bool hideInOverflow)
@@ -125,9 +173,13 @@ public static class StartupService
             using var root = Registry.CurrentUser.OpenSubKey(NotifyIconSettingsPath, writable: false);
             if (root is null) return;
 
-            string exeName = Path.GetFileName(Environment.ProcessPath ?? "ScrollAccel.exe");
-            if (string.IsNullOrEmpty(exeName))
+            string? processPath = Environment.ProcessPath;
+            string exeName = Path.GetFileName(processPath ?? string.Empty);
+            if (string.IsNullOrEmpty(exeName) || string.Equals(exeName, "dotnet.exe", StringComparison.OrdinalIgnoreCase))
+            {
                 exeName = "ScrollAccel.exe";
+                processPath = null;
+            }
             int targetPromoted = hideInOverflow ? 0 : 1;
 
             foreach (string subKeyName in root.GetSubKeyNames())
@@ -135,27 +187,34 @@ public static class StartupService
                 if (subKeyName.IndexOfAny(['\\', '/']) >= 0)
                     continue;
 
-                bool needsUpdate;
-                using (var readSubKey = root.OpenSubKey(subKeyName, writable: false))
+                try
                 {
-                    if (readSubKey is null) continue;
+                    bool needsUpdate;
+                    using (var readSubKey = root.OpenSubKey(subKeyName, writable: false))
+                    {
+                        if (readSubKey is null) continue;
 
-                    string? tooltip = readSubKey.GetValue("InitialTooltip") as string;
-                    string? execPath = readSubKey.GetValue("ExecutablePath") as string;
+                        string? tooltip = readSubKey.GetValue("InitialTooltip") as string;
+                        string? execPath = readSubKey.GetValue("ExecutablePath") as string;
 
-                    if (!IsMatchingNotifyIconEntry(tooltip, execPath, Environment.ProcessPath, exeName))
-                        continue;
+                        if (!IsMatchingNotifyIconEntry(tooltip, execPath, processPath, exeName))
+                            continue;
 
-                    if (readSubKey.GetValue("IsPromoted") is int currentPromoted && currentPromoted == targetPromoted)
-                        continue;
+                        if (readSubKey.GetValue("IsPromoted") is int currentPromoted && currentPromoted == targetPromoted)
+                            continue;
 
-                    needsUpdate = true;
+                        needsUpdate = true;
+                    }
+
+                    if (needsUpdate)
+                    {
+                        using var writeSubKey = root.OpenSubKey(subKeyName, writable: true);
+                        writeSubKey?.SetValue("IsPromoted", targetPromoted, RegistryValueKind.DWord);
+                    }
                 }
-
-                if (needsUpdate)
+                catch (Exception ex) when (ex is UnauthorizedAccessException or SecurityException or IOException or ObjectDisposedException)
                 {
-                    using var writeSubKey = root.OpenSubKey(subKeyName, writable: true);
-                    writeSubKey?.SetValue("IsPromoted", targetPromoted, RegistryValueKind.DWord);
+                    // Continue scanning remaining NotifyIconSettings entries if one subkey is inaccessible
                 }
             }
         }

@@ -35,7 +35,15 @@ internal static unsafe class AppIconHelper
             return null;
 
         BitmapSource enabledIcon = EnsureFrozenBgra32(decoded);
-        BitmapSource disabledIcon = ToGrayscale(enabledIcon);
+        BitmapSource disabledIcon;
+        try
+        {
+            disabledIcon = ToGrayscale(enabledIcon);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or OverflowException)
+        {
+            return null;
+        }
 
         lock (CacheLock)
         {
@@ -190,11 +198,11 @@ internal static unsafe class AppIconHelper
     private static BitmapFrame? SelectClosestFrame(ReadOnlyCollection<BitmapFrame> frames, int targetSize)
     {
         BitmapFrame? best = null;
-        int bestScore = int.MaxValue;
+        long bestScore = long.MaxValue;
         for (int i = 0; i < frames.Count; i++)
         {
             int w = frames[i].PixelWidth;
-            int score = w >= targetSize ? (w - targetSize) : (1000 + targetSize - w);
+            long score = w >= targetSize ? ((long)w - targetSize) : (1000L + targetSize - w);
             if (score < bestScore)
             {
                 bestScore = score;
@@ -204,7 +212,7 @@ internal static unsafe class AppIconHelper
         return best;
     }
 
-    private static bool TrySelectBestIcoEntry(byte[] icoBytes, int targetCx, out uint imgOffset, out uint imgSize)
+    internal static bool TrySelectBestIcoEntry(byte[] icoBytes, int targetCx, out uint imgOffset, out uint imgSize)
     {
         imgOffset = 0;
         imgSize = 0;
@@ -218,12 +226,12 @@ internal static unsafe class AppIconHelper
             return false;
 
         int bestIdx = 0;
-        int bestScore = int.MaxValue;
+        long bestScore = long.MaxValue;
         for (int i = 0; i < count; i++)
         {
             int entryOff = 6 + i * 16;
             int w = icoBytes[entryOff] == 0 ? 256 : icoBytes[entryOff];
-            int score = w >= targetCx ? (w - targetCx) : (1000 + targetCx - w);
+            long score = w >= targetCx ? ((long)w - targetCx) : (1000L + targetCx - w);
             if (score < bestScore)
             {
                 bestScore = score;

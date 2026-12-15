@@ -6,7 +6,7 @@ using ScrollAccel.Models;
 
 namespace ScrollAccel.Services;
 
-public static class ThemeManager
+internal static class ThemeManager
 {
     private const string PersonalizeKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
     private const string DarkThemePackUri = "pack://application:,,,/ScrollAccel;component/Themes/DarkTheme.xaml";

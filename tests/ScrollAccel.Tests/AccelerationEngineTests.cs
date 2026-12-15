@@ -194,4 +194,35 @@ public sealed class AccelerationEngineTests
         Assert.Equal(-400.0, rClamped.TargetDelta, 5);
         Assert.Equal(10.0, rClamped.LinesScrolled, 5);
     }
+
+    [Fact]
+    public void ComputeMultiplier_ExtremeNegativeThresholdAndBoundaryParams_ReturnsFiniteValue()
+    {
+        double mExtremeNeg = AccelerationEngine.ComputeMultiplier(10.0, -double.MaxValue, 2.0, 6.0);
+        Assert.True(double.IsFinite(mExtremeNeg));
+        Assert.InRange(mExtremeNeg, 1.0, 6.0);
+
+        Assert.Equal(1.0, AccelerationEngine.ComputeMultiplier(10.0, 3.0, 2.0, 1.0));
+        Assert.Equal(1.0, AccelerationEngine.ComputeMultiplier(10.0, 3.0, 2.0, 0.5));
+        Assert.Equal(1.0, AccelerationEngine.ComputeMultiplier(20.0, 15.0, 2.0, 6.0));
+    }
+
+    [Fact]
+    public void ProcessWheelTick_MultiTickEmaAndSubDetentDelta_ConvergeWithoutNaN()
+    {
+        var engine = new AccelerationEngine();
+        var settings = AppSettings.CreateDefaults();
+        long freq = Stopwatch.Frequency;
+        long t = 100 * freq;
+
+        // Sub-detent ticks 20ms apart should build smoothed speed via EMA cleanly
+        var r1 = engine.ProcessWheelTick(30, t, freq, settings, 3);
+        var r2 = engine.ProcessWheelTick(30, t + (long)(0.02 * freq), freq, settings, 3);
+        var r3 = engine.ProcessWheelTick(30, t + (long)(0.02 * freq), freq, settings, 3); // dt == 0 clamps to MinTickIntervalSeconds
+
+        Assert.Equal(1.0, r1.Multiplier, 5);
+        Assert.True(r2.SpeedClicksPerSec > 0.0);
+        Assert.True(double.IsFinite(r3.TargetDelta));
+        Assert.True(r3.SpeedClicksPerSec >= r2.SpeedClicksPerSec);
+    }
 }

@@ -3,15 +3,21 @@ using System.Windows.Interop;
 using System.Windows.Threading;
 using ScrollAccel.Models;
 using ScrollAccel.Services;
-using WpfApplication = System.Windows.Application;
 
 namespace ScrollAccel.Tray;
 
-public sealed unsafe class TrayIconService : IDisposable
+internal sealed class ToggleSettingEventArgs(Action<AppSettings> mutator) : EventArgs
+{
+    public Action<AppSettings> Mutator { get; } = mutator;
+}
+
+internal sealed unsafe class TrayIconService : IDisposable
 {
     private const uint TrayIconId = 1;
     private const int WsExToolWindow = 0x00000080;
     private const long MenuOpenDebounceMs = 80;
+    private const uint MinValidDpi = 48;
+    private const uint MaxValidDpi = 960;
 
     private readonly HwndSource _hwndSource;
     private readonly uint _taskbarCreatedMsg;
@@ -25,13 +31,14 @@ public sealed unsafe class TrayIconService : IDisposable
     private long _lastMenuRequestTicks;
     private bool _isDarkTheme;
     private bool _iconAdded;
+    private int _leftClickPending;
     private int _disposedFlag;
 
     private bool IsDisposed => Volatile.Read(ref _disposedFlag) != 0;
 
-    public event Action? OpenSettingsRequested;
-    public event Action<Action<AppSettings>>? ToggleSettingRequested;
-    public event Action? ExitRequested;
+    public event EventHandler? OpenSettingsRequested;
+    public event EventHandler<ToggleSettingEventArgs>? ToggleSettingRequested;
+    public event EventHandler? ExitRequested;
 
     public TrayIconService(AppSettings initialSettings)
     {
@@ -86,6 +93,21 @@ public sealed unsafe class TrayIconService : IDisposable
             AddOrUpdateNotifyIcon(isModify: _iconAdded);
     }
 
+    public void RefreshDpi()
+    {
+        if (IsDisposed)
+            return;
+
+        uint currentDpi = NativeMethods.GetDpiForWindow(_hwndSource.Handle);
+        if (currentDpi is >= MinValidDpi and <= MaxValidDpi && currentDpi != _iconDpi)
+            RefreshTrayIconsForDpi(currentDpi);
+    }
+
+    internal IntPtr InvokeWndProcForTest(int msg, IntPtr wParam, IntPtr lParam, ref bool handled) =>
+        WndProc(_hwndSource.Handle, msg, wParam, lParam, ref handled);
+
+    internal uint CurrentIconDpi => _iconDpi;
+
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
         if (IsDisposed)
@@ -96,12 +118,18 @@ public sealed unsafe class TrayIconService : IDisposable
             int mouseMsg = unchecked((int)(lParam.ToInt64() & 0xFFFF));
             if (mouseMsg == NativeMethods.WM_LBUTTONUP)
             {
-                WpfApplication.Current?.Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
+                if (Interlocked.Exchange(ref _leftClickPending, 1) == 0)
                 {
-                    if (IsDisposed) return;
-                    CloseActiveMenu();
-                    OpenSettingsRequested?.Invoke();
-                });
+                    var op = _hwndSource.Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
+                    {
+                        Volatile.Write(ref _leftClickPending, 0);
+                        if (IsDisposed) return;
+                        CloseActiveMenu();
+                        OpenSettingsRequested?.Invoke(this, EventArgs.Empty);
+                    });
+                    if (op.Status == DispatcherOperationStatus.Aborted)
+                        Volatile.Write(ref _leftClickPending, 0);
+                }
                 handled = true;
             }
             else if (mouseMsg is NativeMethods.WM_RBUTTONUP or NativeMethods.WM_CONTEXTMENU)
@@ -111,7 +139,7 @@ public sealed unsafe class TrayIconService : IDisposable
                     (now - _lastMenuRequestTicks) * 1000.0 / _frequency >= MenuOpenDebounceMs)
                 {
                     _lastMenuRequestTicks = now;
-                    WpfApplication.Current?.Dispatcher.BeginInvoke(DispatcherPriority.Input, ShowContextMenu);
+                    _hwndSource.Dispatcher.BeginInvoke(DispatcherPriority.Input, ShowContextMenu);
                 }
                 handled = true;
             }
@@ -119,8 +147,12 @@ public sealed unsafe class TrayIconService : IDisposable
         else if (msg == NativeMethods.WM_DPICHANGED)
         {
             uint newDpi = (uint)(wParam.ToInt64() & 0xFFFF);
-            if (newDpi > 0 && newDpi != _iconDpi)
+            if (newDpi is >= MinValidDpi and <= MaxValidDpi && newDpi != _iconDpi)
                 RefreshTrayIconsForDpi(newDpi);
+        }
+        else if (msg == NativeMethods.WM_DISPLAYCHANGE)
+        {
+            RefreshDpi();
         }
         else if (_taskbarCreatedMsg != 0 && (uint)msg == _taskbarCreatedMsg)
         {
@@ -146,8 +178,9 @@ public sealed unsafe class TrayIconService : IDisposable
             _enabledIcon = newEnabled;
         if (newDisabled != IntPtr.Zero)
             _disabledIcon = newDisabled;
+        if (newEnabled != IntPtr.Zero || newDisabled != IntPtr.Zero)
+            _iconDpi = newDpi;
 
-        _iconDpi = newDpi;
         AddOrUpdateNotifyIcon(isModify: _iconAdded);
 
         if (newEnabled != IntPtr.Zero && oldEnabled != IntPtr.Zero && oldEnabled != newEnabled)
@@ -205,19 +238,19 @@ public sealed unsafe class TrayIconService : IDisposable
             {
                 Text = "System",
                 IsChecked = _state.Theme == AppThemeMode.System,
-                OnClick = () => ToggleSettingRequested?.Invoke(s => s.Theme = AppThemeMode.System)
+                OnClick = () => ToggleSettingRequested?.Invoke(this, new ToggleSettingEventArgs(s => s.Theme = AppThemeMode.System))
             },
             new()
             {
                 Text = "Dark",
                 IsChecked = _state.Theme == AppThemeMode.Dark,
-                OnClick = () => ToggleSettingRequested?.Invoke(s => s.Theme = AppThemeMode.Dark)
+                OnClick = () => ToggleSettingRequested?.Invoke(this, new ToggleSettingEventArgs(s => s.Theme = AppThemeMode.Dark))
             },
             new()
             {
                 Text = "Light",
                 IsChecked = _state.Theme == AppThemeMode.Light,
-                OnClick = () => ToggleSettingRequested?.Invoke(s => s.Theme = AppThemeMode.Light)
+                OnClick = () => ToggleSettingRequested?.Invoke(this, new ToggleSettingEventArgs(s => s.Theme = AppThemeMode.Light))
             }
         };
 
@@ -227,32 +260,32 @@ public sealed unsafe class TrayIconService : IDisposable
             {
                 Text = "Settings...",
                 IsBold = true,
-                OnClick = () => OpenSettingsRequested?.Invoke()
+                OnClick = () => OpenSettingsRequested?.Invoke(this, EventArgs.Empty)
             },
             new() { IsSeparator = true },
             new()
             {
                 Text = "Enabled",
                 IsChecked = _state.Enabled,
-                OnClick = () => ToggleSettingRequested?.Invoke(s => s.Enabled = !s.Enabled)
+                OnClick = () => ToggleSettingRequested?.Invoke(this, new ToggleSettingEventArgs(s => s.Enabled = !s.Enabled))
             },
             new()
             {
                 Text = "Smooth scroll momentum",
                 IsChecked = _state.EnableSmoothMomentum,
-                OnClick = () => ToggleSettingRequested?.Invoke(s => s.EnableSmoothMomentum = !s.EnableSmoothMomentum)
+                OnClick = () => ToggleSettingRequested?.Invoke(this, new ToggleSettingEventArgs(s => s.EnableSmoothMomentum = !s.EnableSmoothMomentum))
             },
             new()
             {
                 Text = "Launch at Windows startup",
                 IsChecked = _state.LaunchAtStartup,
-                OnClick = () => ToggleSettingRequested?.Invoke(s => s.LaunchAtStartup = !s.LaunchAtStartup)
+                OnClick = () => ToggleSettingRequested?.Invoke(this, new ToggleSettingEventArgs(s => s.LaunchAtStartup = !s.LaunchAtStartup))
             },
             new()
             {
                 Text = "Hide in tray overflow",
                 IsChecked = _state.HideIconInTrayOverflow,
-                OnClick = () => ToggleSettingRequested?.Invoke(s => s.HideIconInTrayOverflow = !s.HideIconInTrayOverflow)
+                OnClick = () => ToggleSettingRequested?.Invoke(this, new ToggleSettingEventArgs(s => s.HideIconInTrayOverflow = !s.HideIconInTrayOverflow))
             },
             new() { IsSeparator = true },
             new()
@@ -264,7 +297,7 @@ public sealed unsafe class TrayIconService : IDisposable
             new()
             {
                 Text = "Exit ScrollAccel",
-                OnClick = () => ExitRequested?.Invoke()
+                OnClick = () => ExitRequested?.Invoke(this, EventArgs.Empty)
             }
         };
 

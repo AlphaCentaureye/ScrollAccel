@@ -4,13 +4,18 @@ using ScrollAccel.Models;
 
 namespace ScrollAccel.Services;
 
-public readonly record struct ScrollInputObservation(
+internal readonly record struct ScrollInputObservation(
     bool IsTrackpad,
     bool IsIgnored,
     double Multiplier,
     double LinesScrolled);
 
-public sealed unsafe class MouseHookService : IDisposable
+internal sealed class ScrollInputObservationEventArgs(ScrollInputObservation observation) : EventArgs
+{
+    public ScrollInputObservation Observation { get; } = observation;
+}
+
+internal sealed unsafe class MouseHookService : IDisposable
 {
     private const int ErrorInvalidParameter = 87;
     private const long TargetAccessCacheMs = 500;
@@ -26,10 +31,10 @@ public sealed unsafe class MouseHookService : IDisposable
 
     private readonly DeviceClassifier _deviceClassifier;
     private readonly AccelerationEngine _accelerationEngine = new();
-    private readonly SmoothScrollWorker _smoothWorker = new();
+    private readonly SmoothScrollWorker _smoothWorker;
     private readonly NativeMethods.LowLevelMouseProc _hookProc;
     private readonly ManualResetEventSlim _hookReadyEvent = new(false);
-    private readonly Thread _hookThread;
+    private readonly Thread? _hookThread;
     private readonly PidAccessCacheEntry[] _pidAccessCache = new PidAccessCacheEntry[PidCacheCapacity];
     private readonly long _frequency = Stopwatch.Frequency;
     private readonly long _targetAccessCacheTicks = Stopwatch.Frequency * TargetAccessCacheMs / 1000;
@@ -38,13 +43,16 @@ public sealed unsafe class MouseHookService : IDisposable
     private readonly uint _currentIntegrityRid;
     private readonly bool _currentHasUiAccess;
     private readonly object _observationLock = new();
+    private readonly object _settingsUpdateLock = new();
     private readonly WaitCallback _dispatchObservationCallback;
 
     private IntPtr _hookHandle;
     private uint _hookThreadId;
     private AppSettings _settings;
+    private long _settingsGeneration;
     private int _desiredEnabled;
     private int _systemWheelScrollLines = 3;
+    private int _mouseWheelRouting = (int)NativeMethods.MOUSEWHEEL_ROUTING_MOUSE_POS;
     private int _engineResetPending;
     private int _pidCacheNextIndex;
     private IntPtr _cachedTargetHwnd;
@@ -61,13 +69,23 @@ public sealed unsafe class MouseHookService : IDisposable
 
     public bool IsHookActive => Volatile.Read(ref _hookHandle) != IntPtr.Zero;
 
-    public event Action<ScrollInputObservation>? InputObserved;
+    public event EventHandler<ScrollInputObservationEventArgs>? InputObserved;
 
     public MouseHookService(AppSettings initialSettings, DeviceClassifier deviceClassifier)
+        : this(initialSettings, deviceClassifier, injectWheelDelta: null, startHookThread: true)
+    {
+    }
+
+    internal MouseHookService(
+        AppSettings initialSettings,
+        DeviceClassifier deviceClassifier,
+        Action<int>? injectWheelDelta,
+        bool startHookThread = true)
     {
         ArgumentNullException.ThrowIfNull(initialSettings);
         ArgumentNullException.ThrowIfNull(deviceClassifier);
 
+        _smoothWorker = new SmoothScrollWorker(injectWheelDelta);
         _settings = CloneAndNormalize(initialSettings);
         _desiredEnabled = _settings.Enabled ? 1 : 0;
         _deviceClassifier = deviceClassifier;
@@ -87,6 +105,12 @@ public sealed unsafe class MouseHookService : IDisposable
 
         RefreshSystemWheelScrollLines();
 
+        if (!startHookThread)
+        {
+            _hookReadyEvent.Set();
+            return;
+        }
+
         _hookThread = new Thread(HookLoop)
         {
             IsBackground = true,
@@ -105,25 +129,35 @@ public sealed unsafe class MouseHookService : IDisposable
             return;
 
         AppSettings normalized = CloneAndNormalize(newSettings);
-        int targetEnabled = normalized.Enabled ? 1 : 0;
-        Volatile.Write(ref _settings, normalized);
-        bool wasEnabled = Interlocked.Exchange(ref _desiredEnabled, targetEnabled) != 0;
-        _deviceClassifier.SetActive(normalized.Enabled);
+        bool sendSyncMessage;
+        lock (_settingsUpdateLock)
+        {
+            if (IsDisposed)
+                return;
 
-        if (!normalized.Enabled)
-        {
-            Volatile.Write(ref _engineResetPending, 1);
-            _smoothWorker.CancelPending();
-        }
-        else
-        {
-            if (!wasEnabled)
+            int targetEnabled = normalized.Enabled ? 1 : 0;
+            Volatile.Write(ref _settings, normalized);
+            bool wasEnabled = Interlocked.Exchange(ref _desiredEnabled, targetEnabled) != 0;
+            Interlocked.Increment(ref _settingsGeneration);
+            _deviceClassifier.SetActive(normalized.Enabled);
+
+            if (!normalized.Enabled)
+            {
                 Volatile.Write(ref _engineResetPending, 1);
-            if (!normalized.EnableSmoothMomentum || normalized.GlideDurationMs <= 0)
                 _smoothWorker.CancelPending();
+            }
+            else
+            {
+                if (!wasEnabled)
+                    Volatile.Write(ref _engineResetPending, 1);
+                if (!normalized.EnableSmoothMomentum || normalized.GlideDurationMs <= 0)
+                    _smoothWorker.CancelPending();
+            }
+
+            sendSyncMessage = wasEnabled != normalized.Enabled && !IsDisposed;
         }
 
-        if (wasEnabled != normalized.Enabled && !IsDisposed)
+        if (sendSyncMessage)
         {
             uint threadId = Volatile.Read(ref _hookThreadId);
             if (threadId != 0)
@@ -144,6 +178,11 @@ public sealed unsafe class MouseHookService : IDisposable
             Volatile.Write(ref _systemWheelScrollLines, (int)lines);
         else
             Volatile.Write(ref _systemWheelScrollLines, 3);
+
+        if (NativeMethods.SystemParametersInfoW(NativeMethods.SPI_GETMOUSEWHEELROUTING, 0, out uint routing, 0))
+            Volatile.Write(ref _mouseWheelRouting, unchecked((int)routing));
+        else
+            Volatile.Write(ref _mouseWheelRouting, (int)NativeMethods.MOUSEWHEEL_ROUTING_MOUSE_POS);
     }
 
     private void HookLoop()
@@ -226,6 +265,28 @@ public sealed unsafe class MouseHookService : IDisposable
         Volatile.Write(ref _hookHandle, handle);
     }
 
+    internal void SetMouseWheelRoutingForTest(uint routing) =>
+        Volatile.Write(ref _mouseWheelRouting, unchecked((int)routing));
+
+    internal IntPtr InvokeHookForTest(int nCode, IntPtr wParam, IntPtr lParam) =>
+        HookCallback(nCode, wParam, lParam);
+
+    internal static bool ShouldPassThroughForUipi(
+        bool cursorAccessible,
+        bool foregroundAccessible,
+        uint mouseWheelRouting,
+        TestInputMode testInputMode,
+        bool ignoreTrackpads)
+    {
+        if (!cursorAccessible)
+            return true;
+
+        if (mouseWheelRouting == NativeMethods.MOUSEWHEEL_ROUTING_FOCUS && !foregroundAccessible)
+            return true;
+
+        return testInputMode == TestInputMode.AutoDetect && ignoreTrackpads && !foregroundAccessible;
+    }
+
     private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
         if (nCode < 0 || wParam != NativeMethods.WM_MOUSEWHEEL || IsDisposed)
@@ -247,6 +308,7 @@ public sealed unsafe class MouseHookService : IDisposable
             if ((hookData->Flags & (NativeMethods.LLMHF_INJECTED | NativeMethods.LLMHF_LOWER_IL_INJECTED)) != 0)
                 return NativeMethods.CallNextHookEx(hookHandle, nCode, wParam, lParam);
 
+            long genBefore = Volatile.Read(ref _settingsGeneration);
             AppSettings settings = Volatile.Read(ref _settings);
             if (!settings.Enabled)
                 return NativeMethods.CallNextHookEx(hookHandle, nCode, wParam, lParam);
@@ -257,15 +319,17 @@ public sealed unsafe class MouseHookService : IDisposable
 
             long now = Stopwatch.GetTimestamp();
 
-            // UIPI blocks non-elevated SendInput to elevated windows; pass through instead of swallowing input
+            // UIPI blocks non-elevated SendInput to elevated windows; pass through instead of swallowing input.
             if (!CanSendInputToCursorTarget(hookData->Pt, now))
                 return NativeMethods.CallNextHookEx(hookHandle, nCode, wParam, lParam);
 
-            // UIPI also blocks background WM_INPUT (RIDEV_INPUTSINK) while an elevated/UIAccess window holds foreground
-            // focus; pass through in AutoDetect + IgnoreTrackpads mode so trackpad input isn't misclassified as mouse.
-            if (settings.TestInputMode == TestInputMode.AutoDetect &&
-                settings.IgnoreTrackpads &&
-                !CanSendInputToForegroundWindow(now))
+            // When hover-scrolling is disabled (focus routing), Windows sends WM_MOUSEWHEEL to the foreground window.
+            // Also, UIPI blocks background WM_INPUT (RIDEV_INPUTSINK) while an elevated/UIAccess window holds foreground
+            // focus, so pass through in AutoDetect + IgnoreTrackpads mode as well.
+            uint wheelRouting = (uint)Volatile.Read(ref _mouseWheelRouting);
+            bool needForegroundCheck = wheelRouting == NativeMethods.MOUSEWHEEL_ROUTING_FOCUS ||
+                                       (settings.TestInputMode == TestInputMode.AutoDetect && settings.IgnoreTrackpads);
+            if (needForegroundCheck && !CanSendInputToForegroundWindow(now))
             {
                 return NativeMethods.CallNextHookEx(hookHandle, nCode, wParam, lParam);
             }
@@ -301,10 +365,24 @@ public sealed unsafe class MouseHookService : IDisposable
             if (!double.IsFinite(result.TargetDelta) || Math.Abs(result.TargetDelta) < 0.001)
                 return NativeMethods.CallNextHookEx(hookHandle, nCode, wParam, lParam);
 
+            if (IsDisposed || Volatile.Read(ref _desiredEnabled) == 0)
+                return NativeMethods.CallNextHookEx(hookHandle, nCode, wParam, lParam);
+
+            bool enableSmoothMomentum = settings.EnableSmoothMomentum;
+            int glideDurationMs = settings.GlideDurationMs;
+            if (Volatile.Read(ref _settingsGeneration) != genBefore)
+            {
+                AppSettings latest = Volatile.Read(ref _settings);
+                if (!latest.Enabled)
+                    return NativeMethods.CallNextHookEx(hookHandle, nCode, wParam, lParam);
+                enableSmoothMomentum = latest.EnableSmoothMomentum;
+                glideDurationMs = latest.GlideDurationMs;
+            }
+
             _smoothWorker.Submit(
                 result.TargetDelta,
-                settings.EnableSmoothMomentum,
-                settings.GlideDurationMs,
+                enableSmoothMomentum,
+                glideDurationMs,
                 result.SpeedClicksPerSec);
 
             if (InputObserved is not null)
@@ -353,7 +431,7 @@ public sealed unsafe class MouseHookService : IDisposable
         }
 
         if (!IsDisposed)
-            InputObserved?.Invoke(observation);
+            InputObserved?.Invoke(this, new ScrollInputObservationEventArgs(observation));
     }
 
     private bool CanSendInputToCursorTarget(NativeMethods.POINT pt, long now)
@@ -379,7 +457,7 @@ public sealed unsafe class MouseHookService : IDisposable
             return true;
 
         if (hwnd == cachedHwnd &&
-            (now - cachedTicks) < _targetAccessCacheTicks)
+            (ulong)(now - cachedTicks) < (ulong)_targetAccessCacheTicks)
         {
             return cachedAccessible;
         }
@@ -404,13 +482,19 @@ public sealed unsafe class MouseHookService : IDisposable
         return accessible;
     }
 
+    internal void SeedPidCacheForTest(uint targetPid, long ticks, bool accessible) =>
+        StorePidAccessCache(targetPid, ticks, accessible);
+
+    internal bool TryGetPidCacheForTest(uint targetPid, long now, out bool accessible) =>
+        TryGetCachedPidAccess(targetPid, now, out accessible);
+
     private bool TryGetCachedPidAccess(uint targetPid, long now, out bool accessible)
     {
         for (int i = 0; i < _pidAccessCache.Length; i++)
         {
             ref readonly var entry = ref _pidAccessCache[i];
             if (entry.Pid == targetPid &&
-                (now - entry.Ticks) < _pidAccessCacheTicks)
+                (ulong)(now - entry.Ticks) < (ulong)_pidAccessCacheTicks)
             {
                 accessible = entry.Accessible;
                 return true;
@@ -435,7 +519,7 @@ public sealed unsafe class MouseHookService : IDisposable
             }
 
             if (reusableSlot < 0 &&
-                (entry.Pid == 0 || (now - entry.Ticks) >= _pidAccessCacheTicks))
+                (entry.Pid == 0 || (ulong)(now - entry.Ticks) >= (ulong)_pidAccessCacheTicks))
             {
                 reusableSlot = i;
             }
@@ -537,14 +621,17 @@ public sealed unsafe class MouseHookService : IDisposable
             if (ridPtr == null)
                 return false;
 
-            if (!NativeMethods.GetTokenInformation(hToken, NativeMethods.TokenUIAccess, buffer, sizeof(uint), out uint uiAccessLen) ||
+            uint extractedRid = *ridPtr;
+            uint* uiAccessPtr = stackalloc uint[1];
+            *uiAccessPtr = 0;
+            if (!NativeMethods.GetTokenInformation(hToken, NativeMethods.TokenUIAccess, uiAccessPtr, sizeof(uint), out uint uiAccessLen) ||
                 uiAccessLen < sizeof(uint))
             {
                 return false;
             }
 
-            rid = *ridPtr;
-            hasUiAccess = *(uint*)buffer != 0;
+            rid = extractedRid;
+            hasUiAccess = *uiAccessPtr != 0;
             return true;
         }
         finally
@@ -566,7 +653,7 @@ public sealed unsafe class MouseHookService : IDisposable
             NativeMethods.PostThreadMessageW(threadId, NativeMethods.WM_QUIT, IntPtr.Zero, IntPtr.Zero);
         }
 
-        if (_hookThread.IsAlive)
+        if (_hookThread is { IsAlive: true })
             _hookThread.Join(1000);
 
         // Fallback unhook if the hook thread did not exit within timeout
@@ -575,7 +662,7 @@ public sealed unsafe class MouseHookService : IDisposable
             NativeMethods.UnhookWindowsHookEx(remainingHandle);
 
         _smoothWorker.Dispose();
-        if (!_hookThread.IsAlive)
+        if (_hookThread is null || !_hookThread.IsAlive)
             _hookReadyEvent.Dispose();
     }
 }

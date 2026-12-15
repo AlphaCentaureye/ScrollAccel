@@ -4,7 +4,7 @@ using ScrollAccel.Services;
 
 namespace ScrollAccel;
 
-public partial class ConfirmDialog : Window
+internal partial class ConfirmDialog : Window
 {
     public ConfirmDialog(string title, string message, string confirmButtonText)
     {
