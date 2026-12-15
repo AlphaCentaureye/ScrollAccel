@@ -557,6 +557,9 @@ internal partial class TrayContextMenuWindow : Window
         _parentMenu = null;
         _pendingSubmenuRow = null;
         _interactiveRows.Clear();
+
+        if (Application.Current is { } app && ReferenceEquals(app.MainWindow, this))
+            app.MainWindow = null;
     }
 
     private void PositionWithinMonitorWorkArea(
@@ -567,41 +570,9 @@ internal partial class TrayContextMenuWindow : Window
         double heightDip)
     {
         IntPtr hMonitor = NativeMethods.MonitorFromPoint(screenAnchorPx, NativeMethods.MONITOR_DEFAULTTONEAREST);
-        var mi = new NativeMethods.MONITORINFO
-        {
-            CbSize = (uint)System.Runtime.InteropServices.Marshal.SizeOf<NativeMethods.MONITORINFO>()
-        };
-
-        double scale = 1.0;
-        if (hMonitor != IntPtr.Zero &&
-            NativeMethods.GetDpiForMonitor(hMonitor, NativeMethods.MDT_EFFECTIVE_DPI, out uint dpiX, out _) == 0 &&
-            dpiX > 0)
-        {
-            scale = dpiX / 96.0;
-        }
-        else
-        {
-            var source = PresentationSource.FromVisual(this);
-            if (source?.CompositionTarget is not null)
-                scale = source.CompositionTarget.TransformToDevice.M11;
-        }
-
-        NativeMethods.RECT workAreaPx;
-        if (hMonitor != IntPtr.Zero && NativeMethods.GetMonitorInfoW(hMonitor, ref mi))
-        {
-            workAreaPx = mi.RcWork;
-        }
-        else
-        {
-            Rect fallbackWork = SystemParameters.WorkArea;
-            workAreaPx = new NativeMethods.RECT
-            {
-                Left = (int)Math.Round(fallbackWork.Left * scale),
-                Top = (int)Math.Round(fallbackWork.Top * scale),
-                Right = (int)Math.Round(fallbackWork.Right * scale),
-                Bottom = (int)Math.Round(fallbackWork.Bottom * scale)
-            };
-        }
+        var source = PresentationSource.FromVisual(this);
+        double fallbackScale = source?.CompositionTarget?.TransformToDevice.M11 ?? 1.0;
+        NativeMethods.GetMonitorWorkAreaAndScale(hMonitor, fallbackScale, out var workAreaPx, out double scale);
 
         int widthPx = Math.Max(1, (int)Math.Ceiling(widthDip * scale));
         int heightPx = Math.Max(1, (int)Math.Ceiling(heightDip * scale));

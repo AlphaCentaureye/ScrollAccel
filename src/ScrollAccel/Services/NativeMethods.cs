@@ -68,6 +68,7 @@ internal static unsafe partial class NativeMethods
     public const uint NIF_ICON = 0x00000002;
     public const uint NIF_TIP = 0x00000004;
 
+    public const uint MONITOR_DEFAULTTOPRIMARY = 0x00000001;
     public const uint MONITOR_DEFAULTTONEAREST = 0x00000002;
     public const uint SWP_NOSIZE = 0x0001;
     public const uint SWP_NOZORDER = 0x0004;
@@ -317,6 +318,13 @@ internal static unsafe partial class NativeMethods
     [DllImport("user32.dll")]
     public static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
 
+    [DllImport("user32.dll")]
+    public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool GetMonitorInfoW(IntPtr hMonitor, ref MONITORINFO lpmi);
@@ -421,4 +429,49 @@ internal static unsafe partial class NativeMethods
 
     [DllImport("dwmapi.dll")]
     public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+    internal static bool TryGetMonitorDpiScale(IntPtr hMonitor, double fallbackScale, out double scale)
+    {
+        if (hMonitor != IntPtr.Zero &&
+            GetDpiForMonitor(hMonitor, MDT_EFFECTIVE_DPI, out uint dpiX, out _) == 0 &&
+            dpiX > 0)
+        {
+            scale = dpiX / 96.0;
+            return true;
+        }
+
+        scale = fallbackScale > 0.0 && double.IsFinite(fallbackScale) ? fallbackScale : 1.0;
+        return false;
+    }
+
+    internal static void GetMonitorWorkAreaAndScale(
+        IntPtr hMonitor,
+        double fallbackVisualScale,
+        out RECT workAreaPx,
+        out double scale)
+    {
+        _ = TryGetMonitorDpiScale(hMonitor, fallbackVisualScale, out scale);
+
+        var mi = new MONITORINFO
+        {
+            CbSize = (uint)Marshal.SizeOf<MONITORINFO>()
+        };
+        if (hMonitor != IntPtr.Zero && GetMonitorInfoW(hMonitor, ref mi))
+        {
+            workAreaPx = mi.RcWork;
+            return;
+        }
+
+        IntPtr primaryMonitor = MonitorFromPoint(default, MONITOR_DEFAULTTOPRIMARY);
+        _ = TryGetMonitorDpiScale(primaryMonitor, fallbackVisualScale, out double primaryScale);
+
+        System.Windows.Rect fallbackWork = System.Windows.SystemParameters.WorkArea;
+        workAreaPx = new RECT
+        {
+            Left = (int)Math.Round(fallbackWork.Left * primaryScale),
+            Top = (int)Math.Round(fallbackWork.Top * primaryScale),
+            Right = (int)Math.Round(fallbackWork.Right * primaryScale),
+            Bottom = (int)Math.Round(fallbackWork.Bottom * primaryScale)
+        };
+    }
 }

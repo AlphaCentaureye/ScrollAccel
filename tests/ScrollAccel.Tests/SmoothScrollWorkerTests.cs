@@ -3,6 +3,7 @@ using Xunit;
 
 namespace ScrollAccel.Tests;
 
+[Collection("SequentialTiming")]
 public sealed class SmoothScrollWorkerTests
 {
     [Fact]
@@ -413,5 +414,69 @@ public sealed class SmoothScrollWorkerTests
 
         Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref totalEmitted) >= 120, 2000));
         Assert.Equal(120, Volatile.Read(ref totalEmitted));
+    }
+
+    [Fact]
+    public void CancelPending_BetweenStepAndInject_SuppressesStaleEmission()
+    {
+        int emittedCount = 0;
+        using var enteredBeforeInject = new ManualResetEventSlim(false);
+        using var allowProceed = new ManualResetEventSlim(false);
+        using var worker = new SmoothScrollWorker(_ => Interlocked.Increment(ref emittedCount));
+
+        worker.BeforeInjectForTest = () =>
+        {
+            enteredBeforeInject.Set();
+            allowProceed.Wait(2000);
+        };
+
+        worker.Submit(240.0, enableSmoothMomentum: false, glideDurationMs: 0);
+        Assert.True(enteredBeforeInject.Wait(2000));
+
+        worker.CancelPending();
+        worker.BeforeInjectForTest = null;
+        allowProceed.Set();
+
+        Assert.True(SpinWait.SpinUntil(() => worker.IsIdleForTest, 2000));
+        Thread.Sleep(25);
+        Assert.Equal(0, Volatile.Read(ref emittedCount));
+    }
+
+    [Fact]
+    public void Submit_DirectionReversalBetweenStepAndInject_SuppressesOldDirectionFrame()
+    {
+        var emitted = new List<int>();
+        using var enteredBeforeInject = new ManualResetEventSlim(false);
+        using var allowProceed = new ManualResetEventSlim(false);
+        using var worker = new SmoothScrollWorker(d =>
+        {
+            lock (emitted)
+                emitted.Add(d);
+        });
+
+        worker.BeforeInjectForTest = () =>
+        {
+            worker.BeforeInjectForTest = null;
+            enteredBeforeInject.Set();
+            allowProceed.Wait(2000);
+        };
+
+        worker.Submit(120.0, enableSmoothMomentum: false, glideDurationMs: 0);
+        Assert.True(enteredBeforeInject.Wait(2000));
+
+        worker.Submit(-120.0, enableSmoothMomentum: false, glideDurationMs: 0);
+        allowProceed.Set();
+
+        Assert.True(SpinWait.SpinUntil(() =>
+        {
+            lock (emitted)
+                return worker.IsIdleForTest && emitted.Count == 1;
+        }, 2000));
+
+        lock (emitted)
+        {
+            Assert.Single(emitted);
+            Assert.Equal(-120, emitted[0]);
+        }
     }
 }

@@ -137,6 +137,12 @@ internal sealed class AccelerationGraphControl : FrameworkElement
         set => SetValue(GraphDotProperty, value);
     }
 
+    protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
+    {
+        base.OnDpiChanged(oldDpi, newDpi);
+        InvalidateVisual();
+    }
+
     protected override void OnRender(DrawingContext drawingContext)
     {
         ArgumentNullException.ThrowIfNull(drawingContext);
@@ -145,6 +151,10 @@ internal sealed class AccelerationGraphControl : FrameworkElement
         double w = ActualWidth;
         double h = ActualHeight;
         if (!double.IsFinite(w) || !double.IsFinite(h) || w < 40 || h < 30) return;
+
+        double dpiScale = VisualTreeHelper.GetDpi(this).PixelsPerDip;
+        if (dpiScale <= 0.0 || !double.IsFinite(dpiScale))
+            dpiScale = 1.0;
 
         var backgroundBrush = GraphBackground ?? Brushes.Transparent;
         var borderBrush = GraphBorder ?? Brushes.Gray;
@@ -155,7 +165,11 @@ internal sealed class AccelerationGraphControl : FrameworkElement
         var dotBrush = GraphDot ?? Brushes.Gray;
 
         var borderPen = GetOrCreatePen(borderBrush, ref _cachedBorderBrush, ref _cachedBorderPen, 1.0, dashed: false, rounded: false);
-        drawingContext.DrawRectangle(backgroundBrush, borderPen, new Rect(0.5, 0.5, w - 1.0, h - 1.0));
+        double borderStrokePx = Math.Max(1.0, Math.Round(1.0 * dpiScale, MidpointRounding.AwayFromZero));
+        double borderInsetDip = (borderStrokePx * 0.5) / dpiScale;
+        double borderWidthDip = Math.Max(1.0, (Math.Floor(w * dpiScale) - borderStrokePx) / dpiScale);
+        double borderHeightDip = Math.Max(1.0, (Math.Floor(h * dpiScale) - borderStrokePx) / dpiScale);
+        drawingContext.DrawRectangle(backgroundBrush, borderPen, new Rect(borderInsetDip, borderInsetDip, borderWidthDip, borderHeightDip));
 
         const double padLeft = 42.0;
         const double padRight = 14.0;
@@ -170,15 +184,12 @@ internal sealed class AccelerationGraphControl : FrameworkElement
         double maxAccel = double.IsFinite(MaxAcceleration) ? MaxAcceleration : 6.0;
 
         var gridPen = GetOrCreatePen(gridBrush, ref _cachedGridBrush, ref _cachedGridPen, 1.0, dashed: false, rounded: false);
-        double dpiScale = VisualTreeHelper.GetDpi(this).PixelsPerDip;
-        if (dpiScale <= 0.0 || !double.IsFinite(dpiScale))
-            dpiScale = 1.0;
         EnsureAxisTextCache(axisTextBrush, dpiScale);
 
         // Horizontal Y-axis gridlines & labels: 12x, 6x, 1x
         for (int i = 0; i < YTicks.Length; i++)
         {
-            double y = SnapToPixelCenter(MapY(YTicks[i].Value, padTop, plotH), dpiScale);
+            double y = SnapForStroke(MapY(YTicks[i].Value, padTop, plotH), 1.0, dpiScale);
             drawingContext.DrawLine(gridPen, new Point(padLeft, y), new Point(padLeft + plotW, y));
 
             FormattedText text = _cachedYTickTexts![i];
@@ -186,7 +197,7 @@ internal sealed class AccelerationGraphControl : FrameworkElement
         }
 
         // Vertical dashed threshold guideline
-        double threshX = SnapToPixelCenter(MapX(speedThreshold, padLeft, plotW), dpiScale);
+        double threshX = SnapForStroke(MapX(speedThreshold, padLeft, plotW), 1.0, dpiScale);
         var dashedPen = GetOrCreatePen(thresholdBrush, ref _cachedThresholdBrush, ref _cachedDashedPen, 1.0, dashed: true, rounded: false);
         drawingContext.DrawLine(dashedPen, new Point(threshX, padTop), new Point(threshX, padTop + plotH));
 
@@ -217,8 +228,13 @@ internal sealed class AccelerationGraphControl : FrameworkElement
         drawingContext.DrawEllipse(dotBrush, null, new Point(threshX, dotY), 2.8, 2.8);
     }
 
-    private static double SnapToPixelCenter(double dipCoord, double dpiScale) =>
-        (Math.Round(dipCoord * dpiScale) + 0.5) / dpiScale;
+    private static double SnapForStroke(double dipCoord, double strokeThicknessDip, double dpiScale)
+    {
+        double strokePx = Math.Max(1.0, Math.Round(strokeThicknessDip * dpiScale, MidpointRounding.AwayFromZero));
+        return ((long)strokePx & 1L) != 0
+            ? (Math.Round(dipCoord * dpiScale) + 0.5) / dpiScale
+            : Math.Round(dipCoord * dpiScale) / dpiScale;
+    }
 
     private static double MapX(double speed, double padLeft, double plotW)
     {

@@ -18,6 +18,7 @@ internal partial class MainWindow : Window
     private readonly AppSettings _appliedSettings;
     private readonly Action<AppSettings> _applyCallback;
     private readonly Action _applyPendingInputStatusAction;
+    private readonly ScrollChangedEventHandler _tryItScrollChangedHandler;
     private readonly object _inputObservationLock = new();
     private bool _isLoading;
     private bool _closingWithApply;
@@ -27,7 +28,6 @@ internal partial class MainWindow : Window
     private double _cachedTryItLineHeight;
     private double _tryItVirtualOffset;
     private double? _tryItLastSetOffset;
-    private int _tryItScrollDirection;
     private TestInputMode _selectedTestInputMode;
     private AppThemeMode _selectedThemeMode;
     private bool _hasCenteredAfterLoad;
@@ -41,8 +41,10 @@ internal partial class MainWindow : Window
         _appliedSettings.Normalize();
         _applyCallback = applyCallback;
         _applyPendingInputStatusAction = ApplyPendingInputStatus;
+        _tryItScrollChangedHandler = OnTryItScrollChanged;
 
         InitializeComponent();
+        TryItTextBox.AddHandler(ScrollViewer.ScrollChangedEvent, _tryItScrollChangedHandler);
         PopulateTryItLines();
         LoadIntoControls(_appliedSettings);
         Loaded += OnWindowLoaded;
@@ -57,7 +59,7 @@ internal partial class MainWindow : Window
         _hasCenteredAfterLoad = true;
         IntPtr hwnd = new WindowInteropHelper(this).Handle;
         if (hwnd != IntPtr.Zero)
-            CenterOnCursorMonitorWorkArea(hwnd);
+            CenterOnMonitorWorkArea(hwnd, useCursorMonitor: false);
     }
 
     protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
@@ -72,6 +74,10 @@ internal partial class MainWindow : Window
     protected override void OnClosed(EventArgs e)
     {
         _isClosed = true;
+        Loaded -= OnWindowLoaded;
+        TryItTextBox.RemoveHandler(ScrollViewer.ScrollChangedEvent, _tryItScrollChangedHandler);
+        if (Application.Current is { } app && ReferenceEquals(app.MainWindow, this))
+            app.MainWindow = null;
         base.OnClosed(e);
     }
 
@@ -92,64 +98,43 @@ internal partial class MainWindow : Window
                 // Best-effort Windows 11 DWM corner preference
             }
 
-            CenterOnCursorMonitorWorkArea(hwnd);
+            CenterOnMonitorWorkArea(hwnd, useCursorMonitor: true);
         }
     }
 
-    private void CenterOnCursorMonitorWorkArea(IntPtr hwnd)
+    private void CenterOnMonitorWorkArea(IntPtr hwnd, bool useCursorMonitor)
     {
-        if (!NativeMethods.GetCursorPos(out var cursorPx))
+        IntPtr hMonitor = IntPtr.Zero;
+        if (!useCursorMonitor)
+            hMonitor = NativeMethods.MonitorFromWindow(hwnd, NativeMethods.MONITOR_DEFAULTTONEAREST);
+
+        if (hMonitor == IntPtr.Zero && NativeMethods.GetCursorPos(out var cursorPx))
+            hMonitor = NativeMethods.MonitorFromPoint(cursorPx, NativeMethods.MONITOR_DEFAULTTONEAREST);
+
+        if (hMonitor == IntPtr.Zero)
             return;
 
-        IntPtr hMonitor = NativeMethods.MonitorFromPoint(cursorPx, NativeMethods.MONITOR_DEFAULTTONEAREST);
-        var mi = new NativeMethods.MONITORINFO
-        {
-            CbSize = (uint)System.Runtime.InteropServices.Marshal.SizeOf<NativeMethods.MONITORINFO>()
-        };
+        var source = PresentationSource.FromVisual(this);
+        double fallbackScale = source?.CompositionTarget?.TransformToDevice.M11 ?? 1.0;
+        NativeMethods.GetMonitorWorkAreaAndScale(hMonitor, fallbackScale, out var workAreaPx, out double scale);
 
-        double scale = 1.0;
-        if (hMonitor != IntPtr.Zero &&
-            NativeMethods.GetDpiForMonitor(hMonitor, NativeMethods.MDT_EFFECTIVE_DPI, out uint dpiX, out _) == 0 &&
-            dpiX > 0)
-        {
-            scale = dpiX / 96.0;
-        }
-        else
-        {
-            var source = PresentationSource.FromVisual(this);
-            if (source?.CompositionTarget is not null)
-                scale = source.CompositionTarget.TransformToDevice.M11;
-        }
-
-        NativeMethods.RECT workAreaPx;
-        if (hMonitor != IntPtr.Zero && NativeMethods.GetMonitorInfoW(hMonitor, ref mi))
-        {
-            workAreaPx = mi.RcWork;
-        }
-        else
-        {
-            Rect fallbackWork = SystemParameters.WorkArea;
-            workAreaPx = new NativeMethods.RECT
-            {
-                Left = (int)Math.Round(fallbackWork.Left * scale),
-                Top = (int)Math.Round(fallbackWork.Top * scale),
-                Right = (int)Math.Round(fallbackWork.Right * scale),
-                Bottom = (int)Math.Round(fallbackWork.Bottom * scale)
-            };
-        }
+        int workW = Math.Max(1, workAreaPx.Right - workAreaPx.Left);
+        int workH = Math.Max(1, workAreaPx.Bottom - workAreaPx.Top);
+        double maxHeightDip = Math.Max(240.0, workH / scale);
+        if (Math.Abs(MaxHeight - maxHeightDip) > 0.5)
+            MaxHeight = maxHeightDip;
 
         double widthDip = ActualWidth > 0 ? ActualWidth : (double.IsFinite(Width) ? Width : 620.0);
         double heightDip = ActualHeight > 0 ? ActualHeight : DesiredSize.Height;
         if (heightDip <= 0)
         {
-            Measure(new Size(widthDip, double.PositiveInfinity));
-            heightDip = DesiredSize.Height > 0 ? DesiredSize.Height : 640.0;
+            Measure(new Size(widthDip, maxHeightDip));
+            heightDip = DesiredSize.Height > 0 ? DesiredSize.Height : Math.Min(640.0, maxHeightDip);
         }
+        heightDip = Math.Min(heightDip, maxHeightDip);
 
         int widthPx = Math.Max(1, (int)Math.Ceiling(widthDip * scale));
         int heightPx = Math.Max(1, (int)Math.Ceiling(heightDip * scale));
-        int workW = workAreaPx.Right - workAreaPx.Left;
-        int workH = workAreaPx.Bottom - workAreaPx.Top;
 
         int leftPx = workAreaPx.Left + Math.Max(0, (workW - widthPx) / 2);
         int topPx = workAreaPx.Top + Math.Max(0, (workH - heightPx) / 2);
@@ -221,6 +206,18 @@ internal partial class MainWindow : Window
     {
         base.OnDpiChanged(oldDpi, newDpi);
         _cachedTryItLineHeight = 0.0;
+
+        IntPtr hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd != IntPtr.Zero)
+        {
+            IntPtr hMonitor = NativeMethods.MonitorFromWindow(hwnd, NativeMethods.MONITOR_DEFAULTTONEAREST);
+            if (hMonitor != IntPtr.Zero)
+            {
+                NativeMethods.GetMonitorWorkAreaAndScale(hMonitor, newDpi.DpiScaleY, out var workAreaPx, out double scale);
+                int workH = Math.Max(1, workAreaPx.Bottom - workAreaPx.Top);
+                MaxHeight = Math.Max(240.0, workH / scale);
+            }
+        }
     }
 
     private void PopulateTryItLines()
@@ -229,7 +226,6 @@ internal partial class MainWindow : Window
         _cachedTryItLineHeight = 0.0;
         _tryItVirtualOffset = 0.0;
         _tryItLastSetOffset = null;
-        _tryItScrollDirection = 0;
     }
 
     private static string BuildTryItSampleText()
@@ -271,6 +267,20 @@ internal partial class MainWindow : Window
         return TryItTextBox.FontSize * TryItTextBox.FontFamily.LineSpacing;
     }
 
+    private void OnTryItScrollChanged(object sender, ScrollChangedEventArgs e)
+    {
+        if (e.VerticalChange == 0.0 && e.ExtentHeightChange == 0.0)
+            return;
+
+        if (_tryItLastSetOffset is not double lastSet ||
+            Math.Abs(e.VerticalOffset - lastSet) > 1.5 ||
+            e.ExtentHeightChange != 0.0)
+        {
+            _tryItVirtualOffset = e.VerticalOffset;
+            _tryItLastSetOffset = null;
+        }
+    }
+
     private void OnTryItPreviewMouseWheel(object sender, MouseWheelEventArgs e)
     {
         if (e.Delta == 0)
@@ -288,20 +298,11 @@ internal partial class MainWindow : Window
         double pixelDelta = -linesToScroll * lineHeight;
 
         double maxOffset = Math.Max(0.0, TryItTextBox.ExtentHeight - TryItTextBox.ViewportHeight);
-        double currentOffset = TryItTextBox.VerticalOffset;
 
-        if (_tryItLastSetOffset is null || Math.Abs(currentOffset - _tryItLastSetOffset.Value) > 1.5)
+        if (_tryItLastSetOffset is null)
         {
-            _tryItVirtualOffset = currentOffset;
-            _tryItScrollDirection = 0;
+            _tryItVirtualOffset = TryItTextBox.VerticalOffset;
         }
-
-        int dir = pixelDelta > 0.0 ? 1 : -1;
-        if (_tryItScrollDirection != 0 && _tryItScrollDirection != dir)
-        {
-            _tryItVirtualOffset = currentOffset;
-        }
-        _tryItScrollDirection = dir;
 
         double nextOffset = Math.Clamp(_tryItVirtualOffset + pixelDelta, 0.0, maxOffset);
         _tryItVirtualOffset = nextOffset;

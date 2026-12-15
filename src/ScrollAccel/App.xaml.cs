@@ -77,7 +77,7 @@ internal sealed partial class App : Application, IDisposable
 
                     long now = Stopwatch.GetTimestamp();
                     long prev = Volatile.Read(ref app._lastActivateSignalTicks);
-                    if (prev != 0 && (now - prev) < app._activateDebounceTicks)
+                    if (prev != 0 && (ulong)(now - prev) < (ulong)app._activateDebounceTicks)
                         return;
 
                     if (Interlocked.CompareExchange(ref app._lastActivateSignalTicks, now, prev) == prev)
@@ -95,7 +95,9 @@ internal sealed partial class App : Application, IDisposable
 
             ThemeManager.ApplyWpfTheme(_currentSettings.Theme);
 
-            _deviceClassifier = new DeviceClassifier(startRawInputListener: true, startActive: _currentSettings.Enabled);
+            _deviceClassifier = new DeviceClassifier(
+                startRawInputListener: true,
+                startActive: MouseHookService.ShouldTrackRawInput(_currentSettings));
             _mouseHook = new MouseHookService(_currentSettings, _deviceClassifier);
 
             _trayService = new TrayIconService(_currentSettings);
@@ -223,18 +225,28 @@ internal sealed partial class App : Application, IDisposable
         }
 
         var window = new MainWindow(_currentSettings, ApplySettings);
-        Volatile.Write(ref _settingsWindow, window);
-        if (_mouseHook is not null)
-            _mouseHook.InputObserved += OnInputObserved;
-
         window.Closed += (_, _) =>
         {
             if (_mouseHook is not null)
                 _mouseHook.InputObserved -= OnInputObserved;
             Volatile.Write(ref _settingsWindow, null);
         };
-        window.Show();
-        window.Activate();
+        Volatile.Write(ref _settingsWindow, window);
+        if (_mouseHook is not null)
+            _mouseHook.InputObserved += OnInputObserved;
+
+        try
+        {
+            window.Show();
+            window.Activate();
+        }
+        catch
+        {
+            if (_mouseHook is not null)
+                _mouseHook.InputObserved -= OnInputObserved;
+            Volatile.Write(ref _settingsWindow, null);
+            throw;
+        }
     }
 
     private void OnQuickToggleSetting(Action<AppSettings> mutator)
@@ -378,8 +390,12 @@ internal sealed partial class App : Application, IDisposable
                 }
                 catch (Exception ex) when (ex is TaskCanceledException or OperationCanceledException or InvalidOperationException)
                 {
-                    // Dispatcher shut down before tray disposal could marshal onto the UI thread
+                    tray.DisposeNativeHandlesFallback();
                 }
+            }
+            else
+            {
+                tray.DisposeNativeHandlesFallback();
             }
         }
 
@@ -393,23 +409,28 @@ internal sealed partial class App : Application, IDisposable
 
     private void ReleaseInstanceSyncObjects()
     {
-        _activateEvent?.Dispose();
-        _activateEvent = null;
+        ReleaseSyncObjects(ref _instanceMutex, ref _ownsMutex, ref _activateEvent);
+    }
 
-        if (_ownsMutex && _instanceMutex is not null)
+    internal static void ReleaseSyncObjects(ref Mutex? mutex, ref bool ownsMutex, ref EventWaitHandle? activateEvent)
+    {
+        if (ownsMutex && mutex is not null)
         {
             try
             {
-                _instanceMutex.ReleaseMutex();
+                mutex.ReleaseMutex();
             }
             catch (Exception ex) when (ex is ApplicationException or ObjectDisposedException)
             {
                 // Ignore if mutex was already released or disposed
             }
-            _ownsMutex = false;
+            ownsMutex = false;
         }
 
-        _instanceMutex?.Dispose();
-        _instanceMutex = null;
+        mutex?.Dispose();
+        mutex = null;
+
+        activateEvent?.Dispose();
+        activateEvent = null;
     }
 }

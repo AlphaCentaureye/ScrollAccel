@@ -34,7 +34,7 @@
         <Grid>
             <Grid.RowDefinitions>
                 <RowDefinition Height="34" />
-                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
             </Grid.RowDefinitions>
 
             <!-- Always-Dark Title Bar -->
@@ -88,7 +88,11 @@
             </Grid>
 
             <!-- Main Settings Body -->
-            <StackPanel Grid.Row="1" Margin="14,10,14,14">
+            <ScrollViewer x:Name="BodyScrollViewer"
+                          Grid.Row="1"
+                          VerticalScrollBarVisibility="Auto"
+                          HorizontalScrollBarVisibility="Disabled">
+                <StackPanel Margin="14,10,14,14">
 
                 <!-- Section 1: Scrolling -->
                 <GroupBox Header="Scrolling"
@@ -450,7 +454,8 @@
                     </StackPanel>
                 </Grid>
 
-            </StackPanel>
+                </StackPanel>
+            </ScrollViewer>
         </Grid>
     </Border>
 </Window>

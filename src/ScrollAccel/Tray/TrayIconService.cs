@@ -20,8 +20,10 @@ internal sealed unsafe class TrayIconService : IDisposable
     private const uint MaxValidDpi = 960;
 
     private readonly HwndSource _hwndSource;
+    private readonly IntPtr _hwnd;
     private readonly uint _taskbarCreatedMsg;
     private readonly long _frequency = Stopwatch.Frequency;
+    private readonly Action _openSettingsAction;
 
     private readonly AppSettings _state;
     private IntPtr _enabledIcon;
@@ -30,11 +32,13 @@ internal sealed unsafe class TrayIconService : IDisposable
     private TrayContextMenuWindow? _activeMenu;
     private long _lastMenuRequestTicks;
     private bool _isDarkTheme;
-    private bool _iconAdded;
+    private int _iconAddedFlag;
     private int _leftClickPending;
     private int _disposedFlag;
+    private int _hwndDisposedFlag;
 
     private bool IsDisposed => Volatile.Read(ref _disposedFlag) != 0;
+    private bool IsIconAdded => Volatile.Read(ref _iconAddedFlag) != 0;
 
     public event EventHandler? OpenSettingsRequested;
     public event EventHandler<ToggleSettingEventArgs>? ToggleSettingRequested;
@@ -47,6 +51,7 @@ internal sealed unsafe class TrayIconService : IDisposable
         _state = initialSettings.Clone();
         _isDarkTheme = ThemeManager.ResolveIsDark(initialSettings.Theme);
         _taskbarCreatedMsg = NativeMethods.RegisterWindowMessageW("TaskbarCreated");
+        _openSettingsAction = OnLeftClickOpenSettings;
 
         try
         {
@@ -58,9 +63,10 @@ internal sealed unsafe class TrayIconService : IDisposable
                 Height = 0
             };
             _hwndSource = new HwndSource(parameters);
+            _hwnd = _hwndSource.Handle;
             _hwndSource.AddHook(WndProc);
 
-            _iconDpi = NativeMethods.GetDpiForWindow(_hwndSource.Handle);
+            _iconDpi = NativeMethods.GetDpiForWindow(_hwnd);
             _enabledIcon = AppIconHelper.CreateSmallTrayIcon(enabled: true, _iconDpi);
             _disabledIcon = AppIconHelper.CreateSmallTrayIcon(enabled: false, _iconDpi);
 
@@ -73,8 +79,7 @@ internal sealed unsafe class TrayIconService : IDisposable
                 _hwndSource.RemoveHook(WndProc);
                 _hwndSource.Dispose();
             }
-            if (_enabledIcon != IntPtr.Zero) NativeMethods.DestroyIcon(_enabledIcon);
-            if (_disabledIcon != IntPtr.Zero) NativeMethods.DestroyIcon(_disabledIcon);
+            DestroyCachedIcons();
             throw;
         }
     }
@@ -86,11 +91,14 @@ internal sealed unsafe class TrayIconService : IDisposable
         if (IsDisposed) return;
 
         bool enabledChanged = _state.Enabled != settings.Enabled;
+        bool themeNeedsResolve = _state.Theme != settings.Theme || settings.Theme == AppThemeMode.System;
         settings.CopyTo(_state);
-        _isDarkTheme = ThemeManager.ResolveIsDark(settings.Theme);
+        if (themeNeedsResolve)
+            _isDarkTheme = ThemeManager.ResolveIsDark(settings.Theme);
 
-        if (!_iconAdded || enabledChanged)
-            AddOrUpdateNotifyIcon(isModify: _iconAdded);
+        bool iconAdded = IsIconAdded;
+        if (!iconAdded || enabledChanged)
+            AddOrUpdateNotifyIcon(isModify: iconAdded);
     }
 
     public void RefreshDpi()
@@ -120,13 +128,7 @@ internal sealed unsafe class TrayIconService : IDisposable
             {
                 if (Interlocked.Exchange(ref _leftClickPending, 1) == 0)
                 {
-                    var op = _hwndSource.Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
-                    {
-                        Volatile.Write(ref _leftClickPending, 0);
-                        if (IsDisposed) return;
-                        CloseActiveMenu();
-                        OpenSettingsRequested?.Invoke(this, EventArgs.Empty);
-                    });
+                    var op = _hwndSource.Dispatcher.BeginInvoke(DispatcherPriority.Input, _openSettingsAction);
                     if (op.Status == DispatcherOperationStatus.Aborted)
                         Volatile.Write(ref _leftClickPending, 0);
                 }
@@ -156,11 +158,19 @@ internal sealed unsafe class TrayIconService : IDisposable
         }
         else if (_taskbarCreatedMsg != 0 && (uint)msg == _taskbarCreatedMsg)
         {
-            _iconAdded = false;
+            Volatile.Write(ref _iconAddedFlag, 0);
             AddOrUpdateNotifyIcon(isModify: false);
         }
 
         return IntPtr.Zero;
+    }
+
+    private void OnLeftClickOpenSettings()
+    {
+        Volatile.Write(ref _leftClickPending, 0);
+        if (IsDisposed) return;
+        CloseActiveMenu();
+        OpenSettingsRequested?.Invoke(this, EventArgs.Empty);
     }
 
     private void RefreshTrayIconsForDpi(uint newDpi)
@@ -171,26 +181,41 @@ internal sealed unsafe class TrayIconService : IDisposable
         IntPtr newEnabled = AppIconHelper.CreateSmallTrayIcon(enabled: true, newDpi);
         IntPtr newDisabled = AppIconHelper.CreateSmallTrayIcon(enabled: false, newDpi);
 
-        IntPtr oldEnabled = _enabledIcon;
-        IntPtr oldDisabled = _disabledIcon;
+        if (IsDisposed)
+        {
+            if (newEnabled != IntPtr.Zero) NativeMethods.DestroyIcon(newEnabled);
+            if (newDisabled != IntPtr.Zero) NativeMethods.DestroyIcon(newDisabled);
+            return;
+        }
 
-        if (newEnabled != IntPtr.Zero)
-            _enabledIcon = newEnabled;
-        if (newDisabled != IntPtr.Zero)
-            _disabledIcon = newDisabled;
+        IntPtr oldEnabled = newEnabled != IntPtr.Zero
+            ? Interlocked.Exchange(ref _enabledIcon, newEnabled)
+            : IntPtr.Zero;
+        IntPtr oldDisabled = newDisabled != IntPtr.Zero
+            ? Interlocked.Exchange(ref _disabledIcon, newDisabled)
+            : IntPtr.Zero;
         if (newEnabled != IntPtr.Zero || newDisabled != IntPtr.Zero)
             _iconDpi = newDpi;
 
-        AddOrUpdateNotifyIcon(isModify: _iconAdded);
-
-        if (newEnabled != IntPtr.Zero && oldEnabled != IntPtr.Zero && oldEnabled != newEnabled)
+        if (oldEnabled != IntPtr.Zero && oldEnabled != newEnabled)
             NativeMethods.DestroyIcon(oldEnabled);
-        if (newDisabled != IntPtr.Zero && oldDisabled != IntPtr.Zero && oldDisabled != newDisabled)
+        if (oldDisabled != IntPtr.Zero && oldDisabled != newDisabled)
             NativeMethods.DestroyIcon(oldDisabled);
+
+        if (IsDisposed)
+        {
+            DeleteNotifyIconSafe();
+            DestroyCachedIcons();
+            return;
+        }
+
+        AddOrUpdateNotifyIcon(isModify: IsIconAdded);
     }
 
     private void AddOrUpdateNotifyIcon(bool isModify)
     {
+        if (IsDisposed)
+            return;
         IntPtr icon = _state.Enabled
             ? _enabledIcon
             : (_disabledIcon != IntPtr.Zero ? _disabledIcon : _enabledIcon);
@@ -218,11 +243,11 @@ internal sealed unsafe class TrayIconService : IDisposable
         bool ok = NativeMethods.Shell_NotifyIconW(isModify ? NativeMethods.NIM_MODIFY : NativeMethods.NIM_ADD, ref data);
         if (!ok && isModify)
         {
-            _iconAdded = false;
+            Volatile.Write(ref _iconAddedFlag, 0);
             ok = NativeMethods.Shell_NotifyIconW(NativeMethods.NIM_ADD, ref data);
         }
         if (ok)
-            _iconAdded = true;
+            Volatile.Write(ref _iconAddedFlag, 1);
     }
 
     private void ShowContextMenu()
@@ -334,6 +359,26 @@ internal sealed unsafe class TrayIconService : IDisposable
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposedFlag, 1) == 0)
+        {
+            OpenSettingsRequested = null;
+            ToggleSettingRequested = null;
+            ExitRequested = null;
+
+            DeleteNotifyIconSafe();
+            DestroyCachedIcons();
+        }
+
+        if (Interlocked.Exchange(ref _hwndDisposedFlag, 1) == 0)
+        {
+            CloseActiveMenu();
+            _hwndSource.RemoveHook(WndProc);
+            _hwndSource.Dispose();
+        }
+    }
+
+    internal void DisposeNativeHandlesFallback()
+    {
         if (Interlocked.Exchange(ref _disposedFlag, 1) != 0)
             return;
 
@@ -341,32 +386,32 @@ internal sealed unsafe class TrayIconService : IDisposable
         ToggleSettingRequested = null;
         ExitRequested = null;
 
-        CloseActiveMenu();
+        DeleteNotifyIconSafe();
+        DestroyCachedIcons();
+    }
 
-        if (_iconAdded)
+    private void DeleteNotifyIconSafe()
+    {
+        if (Interlocked.Exchange(ref _iconAddedFlag, 0) != 0 && _hwnd != IntPtr.Zero)
         {
             var data = new NativeMethods.NOTIFYICONDATAW
             {
                 CbSize = (uint)sizeof(NativeMethods.NOTIFYICONDATAW),
-                HWnd = _hwndSource.Handle,
+                HWnd = _hwnd,
                 UID = TrayIconId
             };
             NativeMethods.Shell_NotifyIconW(NativeMethods.NIM_DELETE, ref data);
-            _iconAdded = false;
         }
+    }
 
-        _hwndSource.RemoveHook(WndProc);
-        _hwndSource.Dispose();
+    private void DestroyCachedIcons()
+    {
+        IntPtr enabledIcon = Interlocked.Exchange(ref _enabledIcon, IntPtr.Zero);
+        if (enabledIcon != IntPtr.Zero)
+            NativeMethods.DestroyIcon(enabledIcon);
 
-        if (_enabledIcon != IntPtr.Zero)
-        {
-            NativeMethods.DestroyIcon(_enabledIcon);
-            _enabledIcon = IntPtr.Zero;
-        }
-        if (_disabledIcon != IntPtr.Zero)
-        {
-            NativeMethods.DestroyIcon(_disabledIcon);
-            _disabledIcon = IntPtr.Zero;
-        }
+        IntPtr disabledIcon = Interlocked.Exchange(ref _disabledIcon, IntPtr.Zero);
+        if (disabledIcon != IntPtr.Zero)
+            NativeMethods.DestroyIcon(disabledIcon);
     }
 }

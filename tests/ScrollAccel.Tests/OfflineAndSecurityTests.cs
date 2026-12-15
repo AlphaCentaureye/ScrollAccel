@@ -239,16 +239,58 @@ public sealed class OfflineAndSecurityTests
         }
         finally
         {
-            e1?.Dispose();
-            try
-            {
-                if (m1 is not null && created1)
-                    m1.ReleaseMutex();
-            }
-            finally
-            {
-                m1?.Dispose();
-            }
+            App.ReleaseSyncObjects(ref m1, ref created1, ref e1);
+            Assert.Null(m1);
+            Assert.Null(e1);
+            Assert.False(created1);
         }
+    }
+
+    [Fact]
+    public void App_SingleInstanceSync_HandlesNullArgsAndReacquireAfterReleaseCleanly()
+    {
+        Assert.False(App.IsTrayStartupArgument(null));
+
+        string suffix = Guid.NewGuid().ToString("N");
+        string mutexName = $@"Local\ScrollAccel.Test.Reacquire.Mutex.{suffix}";
+        string eventName = $@"Local\ScrollAccel.Test.Reacquire.Event.{suffix}";
+
+        Mutex? m1 = null;
+        EventWaitHandle? e1 = null;
+        bool created1 = false;
+        Assert.True(App.TryAcquireSingleInstanceSyncObjects(mutexName, eventName, out m1, out e1, out created1));
+        Assert.True(created1);
+
+        App.ReleaseSyncObjects(ref m1, ref created1, ref e1);
+
+        Mutex? m2 = null;
+        EventWaitHandle? e2 = null;
+        bool created2 = false;
+        try
+        {
+            Assert.True(App.TryAcquireSingleInstanceSyncObjects(mutexName, eventName, out m2, out e2, out created2));
+            Assert.True(created2);
+        }
+        finally
+        {
+            App.ReleaseSyncObjects(ref m2, ref created2, ref e2);
+        }
+    }
+
+    [Fact]
+    public void AppManifest_EnforcesAsInvokerWithoutUiAccess()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "ScrollAccel.slnx")))
+        {
+            dir = dir.Parent;
+        }
+        Assert.NotNull(dir);
+
+        string manifestPath = Path.Combine(dir!.FullName, "src", "ScrollAccel", "app.manifest");
+        Assert.True(File.Exists(manifestPath));
+        string manifest = File.ReadAllText(manifestPath);
+        Assert.Contains("level=\"asInvoker\"", manifest, StringComparison.Ordinal);
+        Assert.Contains("uiAccess=\"false\"", manifest, StringComparison.Ordinal);
     }
 }

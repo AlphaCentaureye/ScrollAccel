@@ -31,7 +31,15 @@ internal sealed class SmoothScrollWorker : IDisposable
     private long _pendingDirectDelta;
     private int _activeImpulseCount;
     private int _currentDirection;
+    private long _cancelGeneration;
+    private volatile Action? _beforeInjectForTest;
     private volatile bool _disposed;
+
+    internal Action? BeforeInjectForTest
+    {
+        get => _beforeInjectForTest;
+        set => _beforeInjectForTest = value;
+    }
 
     public SmoothScrollWorker(Action<int>? injectWheelDelta = null)
     {
@@ -63,6 +71,11 @@ internal sealed class SmoothScrollWorker : IDisposable
             lock (_lock)
             {
                 if (_disposed) return;
+
+                if (_activeImpulseCount > 0 || (_currentDirection != 0 && _currentDirection != direction))
+                {
+                    _cancelGeneration++;
+                }
 
                 if (_currentDirection != 0 && _currentDirection != direction)
                 {
@@ -96,6 +109,11 @@ internal sealed class SmoothScrollWorker : IDisposable
         lock (_lock)
         {
             if (_disposed) return;
+
+            if ((_currentDirection != 0 && _currentDirection != direction) || _pendingDirectDelta != 0)
+            {
+                _cancelGeneration++;
+            }
 
             if (_currentDirection != 0 && _currentDirection != direction)
             {
@@ -135,6 +153,7 @@ internal sealed class SmoothScrollWorker : IDisposable
     {
         lock (_lock)
         {
+            _cancelGeneration++;
             ClearImpulsesLocked();
             _directRemainder = 0;
             _pendingDirectDelta = 0;
@@ -196,19 +215,23 @@ internal sealed class SmoothScrollWorker : IDisposable
             {
                 while (!_disposed)
                 {
-                    int emitDelta = StepImpulses(out bool anyActive);
+                    int emitDelta = StepImpulses(out bool anyActive, out long stepGeneration);
                     if (emitDelta != 0)
                     {
-                        try
+                        _beforeInjectForTest?.Invoke();
+                        if (!_disposed && Volatile.Read(ref _cancelGeneration) == stepGeneration)
                         {
-                            _injectWheelDelta(emitDelta);
-                        }
+                            try
+                            {
+                                _injectWheelDelta(emitDelta);
+                            }
 #pragma warning disable CA1031 // Worker loop must stay alive if a caller-supplied injection callback throws
-                        catch
-                        {
-                            // Keep worker thread alive even if an injection delegate fails
-                        }
+                            catch
+                            {
+                                // Keep worker thread alive even if an injection delegate fails
+                            }
 #pragma warning restore CA1031
+                        }
                     }
 
                     if (!anyActive)
@@ -246,13 +269,14 @@ internal sealed class SmoothScrollWorker : IDisposable
         }
     }
 
-    private int StepImpulses(out bool anyActive)
+    private int StepImpulses(out bool anyActive, out long stepGeneration)
     {
         double stepTotal = 0.0;
         anyActive = false;
 
         lock (_lock)
         {
+            stepGeneration = _cancelGeneration;
             long now = Stopwatch.GetTimestamp();
 
             if (_pendingDirectDelta != 0)
@@ -358,6 +382,7 @@ internal sealed class SmoothScrollWorker : IDisposable
         {
             if (_disposed) return;
             _disposed = true;
+            _cancelGeneration++;
             ClearImpulsesLocked();
             _directRemainder = 0;
             _pendingDirectDelta = 0;

@@ -277,4 +277,57 @@ public sealed class DeviceClassifierTests
         Assert.Equal(InputDeviceKind.Unknown, classifier.LastMouseKind);
         Assert.False(classifier.HasTouchpadDeviceForTest);
     }
+
+    [Fact]
+    public void RecordMouseHeader_TransientQueryFailure_IsNotCached()
+    {
+        using var classifier = new DeviceClassifier(startRawInputListener: false, startActive: true);
+        var deviceHandle = new IntPtr(9001);
+        int queryCount = 0;
+
+        classifier.QueryDeviceKindOverrideForTest = (_, _) =>
+        {
+            queryCount++;
+            return queryCount == 1
+                ? (false, InputDeviceKind.ExternalMouse)
+                : (true, InputDeviceKind.BuiltInTrackpad);
+        };
+
+        classifier.RecordMouseHeader(deviceHandle);
+        Assert.Equal(InputDeviceKind.ExternalMouse, classifier.LastMouseKind);
+        Assert.Equal(0, classifier.CachedDeviceCountForTest);
+
+        // Second call must re-query instead of using a cached transient failure
+        classifier.RecordMouseHeader(deviceHandle);
+        Assert.Equal(InputDeviceKind.BuiltInTrackpad, classifier.LastMouseKind);
+        Assert.Equal(1, classifier.CachedDeviceCountForTest);
+        Assert.True(classifier.HasTouchpadDeviceForTest);
+    }
+
+    [Fact]
+    public void EvictionAtCapacity_EvictedTrackpadRemoval_StillClearsTouchpadPresence()
+    {
+        const nint gidcRemoval = 2;
+        using var classifier = new DeviceClassifier(startRawInputListener: false, startActive: true);
+        var evictedTrackpad = new IntPtr(7000);
+        classifier.SeedCachedDeviceForTest(evictedTrackpad, InputDeviceKind.BuiltInTrackpad, recordTouchpadHid: true);
+
+        // Fill cache with 64 other trackpads so evictedTrackpad is forced out of _deviceCache
+        for (int i = 1; i <= 65; i++)
+        {
+            classifier.SeedCachedDeviceForTest(new IntPtr(8000 + i), InputDeviceKind.BuiltInTrackpad, recordTouchpadHid: false);
+        }
+
+        Assert.Equal(64, classifier.CachedDeviceCountForTest);
+        Assert.True(classifier.HasTouchpadDeviceForTest);
+
+        // Remove all 65 newer trackpads and also the originally evicted trackpad handle
+        for (int i = 1; i <= 65; i++)
+        {
+            classifier.HandleDeviceChange((IntPtr)gidcRemoval, new IntPtr(8000 + i));
+        }
+        classifier.HandleDeviceChange((IntPtr)gidcRemoval, evictedTrackpad);
+
+        Assert.False(classifier.HasTouchpadDeviceForTest);
+    }
 }

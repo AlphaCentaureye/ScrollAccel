@@ -364,4 +364,62 @@ public sealed class AppSettingsTests
                 Directory.Delete(tempDir, recursive: true);
         }
     }
+
+    [Fact]
+    public void Normalize_ClampsLowerBoundsAndInvalidEnumsCorrectly()
+    {
+        var settings = new AppSettings
+        {
+            LinesPerWheelTick = -2.0,
+            AccelerationCurve = 0.0,
+            MaxAcceleration = -5.0,
+            SpeedThreshold = -10,
+            GlideDurationMs = -50,
+            TestInputMode = (TestInputMode)999,
+            Theme = (AppThemeMode)999
+        };
+
+        settings.Normalize();
+
+        Assert.Equal(1.0, settings.LinesPerWheelTick);
+        Assert.Equal(1.00, settings.AccelerationCurve);
+        Assert.Equal(1.0, settings.MaxAcceleration);
+        Assert.Equal(0, settings.SpeedThreshold);
+        Assert.Equal(0, settings.GlideDurationMs);
+        Assert.Equal(TestInputMode.AutoDetect, settings.TestInputMode);
+        Assert.Equal(AppThemeMode.System, settings.Theme);
+    }
+
+    [Fact]
+    public void SettingsStore_Load_HandlesEmptyObjectAndUtf8Bom_AndNullSaveThrows()
+    {
+        Assert.Throws<ArgumentNullException>(() => SettingsStore.Save(null!));
+
+        string tempDir = Path.Combine(Path.GetTempPath(), "ScrollAccelTests_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        string emptyObjPath = Path.Combine(tempDir, "empty.json");
+        string bomPath = Path.Combine(tempDir, "bom.json");
+
+        try
+        {
+            File.WriteAllText(emptyObjPath, "{}");
+            var fromEmptyObj = SettingsStore.Load(emptyObjPath, out bool emptyExisted);
+            Assert.True(emptyExisted);
+            Assert.Equal(AppSettings.CreateDefaults(), fromEmptyObj);
+
+            byte[] bomAndJson = System.Text.Encoding.UTF8.GetPreamble()
+                .Concat(System.Text.Encoding.UTF8.GetBytes("{\"LinesPerWheelTick\":3.5,\"InvertScroll\":true}"))
+                .ToArray();
+            File.WriteAllBytes(bomPath, bomAndJson);
+            var fromBom = SettingsStore.Load(bomPath, out bool bomExisted);
+            Assert.True(bomExisted);
+            Assert.Equal(3.5, fromBom.LinesPerWheelTick);
+            Assert.True(fromBom.InvertScroll);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
 }

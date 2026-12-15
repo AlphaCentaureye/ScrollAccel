@@ -42,9 +42,58 @@ public sealed class MouseHookServiceTests
     {
         Assert.True(MouseHookService.ShouldPassThroughForUipi(false, true, NativeMethods.MOUSEWHEEL_ROUTING_MOUSE_POS, TestInputMode.ForceExternalMouse, false));
         Assert.True(MouseHookService.ShouldPassThroughForUipi(true, false, NativeMethods.MOUSEWHEEL_ROUTING_FOCUS, TestInputMode.ForceExternalMouse, false));
+        Assert.True(MouseHookService.ShouldPassThroughForUipi(true, false, NativeMethods.MOUSEWHEEL_ROUTING_HYBRID, TestInputMode.ForceExternalMouse, false));
+        Assert.True(MouseHookService.ShouldPassThroughForUipi(true, false, NativeMethods.MOUSEWHEEL_ROUTING_HYBRID, TestInputMode.AutoDetect, false));
         Assert.False(MouseHookService.ShouldPassThroughForUipi(true, false, NativeMethods.MOUSEWHEEL_ROUTING_MOUSE_POS, TestInputMode.ForceExternalMouse, false));
         Assert.True(MouseHookService.ShouldPassThroughForUipi(true, false, NativeMethods.MOUSEWHEEL_ROUTING_MOUSE_POS, TestInputMode.AutoDetect, true));
         Assert.False(MouseHookService.ShouldPassThroughForUipi(true, false, NativeMethods.MOUSEWHEEL_ROUTING_MOUSE_POS, TestInputMode.AutoDetect, false));
+    }
+
+    [Fact]
+    public void ShouldTrackRawInput_GatesOnEnabledIgnoreTrackpadsAndAutoDetect()
+    {
+        var s = AppSettings.CreateDefaults();
+        Assert.True(MouseHookService.ShouldTrackRawInput(s));
+
+        s.IgnoreTrackpads = false;
+        Assert.False(MouseHookService.ShouldTrackRawInput(s));
+
+        s.IgnoreTrackpads = true;
+        s.TestInputMode = TestInputMode.ForceExternalMouse;
+        Assert.False(MouseHookService.ShouldTrackRawInput(s));
+
+        s.TestInputMode = TestInputMode.AutoDetect;
+        s.Enabled = false;
+        Assert.False(MouseHookService.ShouldTrackRawInput(s));
+    }
+
+    [Fact]
+    public void TryGetCurrentProcessSecurityInfo_ReturnsValidIntegrityAndUiAccess()
+    {
+        Assert.True(MouseHookService.TryGetCurrentProcessSecurityInfoForTest(out uint rid, out _));
+        Assert.True(rid >= 0x1000);
+    }
+
+    [Fact]
+    public unsafe void InvokeHookForTest_LowerIlInjectedFlag_PassesThrough()
+    {
+        using var classifier = new DeviceClassifier(startRawInputListener: false, startActive: false);
+        int injected = 0;
+        var settings = new AppSettings
+        {
+            Enabled = true,
+            TestInputMode = TestInputMode.ForceExternalMouse
+        };
+        using var hook = new MouseHookService(settings, classifier, d => Interlocked.Add(ref injected, d), startHookThread: false);
+
+        var lowerIlInjected = new NativeMethods.MSLLHOOKSTRUCT
+        {
+            Flags = NativeMethods.LLMHF_LOWER_IL_INJECTED,
+            MouseData = unchecked((uint)(120 << 16))
+        };
+        _ = hook.InvokeHookForTest(0, NativeMethods.WM_MOUSEWHEEL, (IntPtr)(&lowerIlInjected));
+        Thread.Sleep(25);
+        Assert.Equal(0, Volatile.Read(ref injected));
     }
 
     [Fact]
@@ -333,7 +382,7 @@ public sealed class MouseHookServiceTests
     }
 
     [Fact]
-    public unsafe void UpdateSettings_ConcurrentDisableAndInvertDuringHook_LeavesNoPendingMomentumWhenDisabled()
+    public async Task UpdateSettings_ConcurrentDisableAndInvertDuringHook_LeavesNoPendingMomentumWhenDisabled()
     {
         using var classifier = new DeviceClassifier(startRawInputListener: false, startActive: true);
         var settings = new AppSettings
@@ -367,6 +416,16 @@ public sealed class MouseHookServiceTests
 
         try
         {
+            RunHookLoop(hook);
+        }
+        finally
+        {
+            await stop.CancelAsync().ConfigureAwait(true);
+            await toggleTask.ConfigureAwait(true);
+        }
+
+        static unsafe void RunHookLoop(MouseHookService targetHook)
+        {
             var tick = new NativeMethods.MSLLHOOKSTRUCT
             {
                 Pt = new NativeMethods.POINT { X = -99999, Y = -99999 },
@@ -375,13 +434,8 @@ public sealed class MouseHookServiceTests
 
             for (int i = 0; i < 200; i++)
             {
-                _ = hook.InvokeHookForTest(0, NativeMethods.WM_MOUSEWHEEL, (IntPtr)(&tick));
+                _ = targetHook.InvokeHookForTest(0, NativeMethods.WM_MOUSEWHEEL, (IntPtr)(&tick));
             }
-        }
-        finally
-        {
-            stop.Cancel();
-            toggleTask.GetAwaiter().GetResult();
         }
 
         var finalOff = settings.Clone();

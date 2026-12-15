@@ -217,7 +217,11 @@ internal static class SettingsStore
                 if (totalRead == 0 || totalRead > MaxSettingsFileBytes)
                     return AppSettings.CreateDefaults();
 
-                var loaded = JsonSerializer.Deserialize(buffer.AsSpan(0, totalRead), JsonContext.AppSettings);
+                ReadOnlySpan<byte> jsonSpan = buffer.AsSpan(0, totalRead);
+                if (jsonSpan.Length >= 3 && jsonSpan[0] == 0xEF && jsonSpan[1] == 0xBB && jsonSpan[2] == 0xBF)
+                    jsonSpan = jsonSpan[3..];
+
+                var loaded = JsonSerializer.Deserialize(jsonSpan, JsonContext.AppSettings);
                 if (loaded is null)
                     return AppSettings.CreateDefaults();
 

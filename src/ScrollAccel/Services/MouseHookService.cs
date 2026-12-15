@@ -89,7 +89,7 @@ internal sealed unsafe class MouseHookService : IDisposable
         _settings = CloneAndNormalize(initialSettings);
         _desiredEnabled = _settings.Enabled ? 1 : 0;
         _deviceClassifier = deviceClassifier;
-        _deviceClassifier.SetActive(_settings.Enabled);
+        _deviceClassifier.SetActive(ShouldTrackRawInput(_settings));
         _hookProc = HookCallback;
         _dispatchObservationCallback = DispatchPendingObservation;
         if (TryGetProcessSecurityInfo(NativeMethods.GetCurrentProcess(), out uint selfRid, out bool selfUiAccess))
@@ -140,7 +140,7 @@ internal sealed unsafe class MouseHookService : IDisposable
             Volatile.Write(ref _settings, normalized);
             bool wasEnabled = Interlocked.Exchange(ref _desiredEnabled, targetEnabled) != 0;
             Interlocked.Increment(ref _settingsGeneration);
-            _deviceClassifier.SetActive(normalized.Enabled);
+            _deviceClassifier.SetActive(ShouldTrackRawInput(normalized));
 
             if (!normalized.Enabled)
             {
@@ -156,7 +156,7 @@ internal sealed unsafe class MouseHookService : IDisposable
                     _smoothWorker.CancelPending();
             }
 
-            sendSyncMessage = wasEnabled != normalized.Enabled && !IsDisposed;
+            sendSyncMessage = (wasEnabled != normalized.Enabled || (normalized.Enabled && !IsHookActive)) && !IsDisposed;
         }
 
         if (sendSyncMessage)
@@ -273,6 +273,12 @@ internal sealed unsafe class MouseHookService : IDisposable
     internal IntPtr InvokeHookForTest(int nCode, IntPtr wParam, IntPtr lParam) =>
         HookCallback(nCode, wParam, lParam);
 
+    internal static bool ShouldTrackRawInput(AppSettings settings)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        return settings.Enabled && settings.IgnoreTrackpads && settings.TestInputMode == TestInputMode.AutoDetect;
+    }
+
     internal static bool ShouldPassThroughForUipi(
         bool cursorAccessible,
         bool foregroundAccessible,
@@ -283,8 +289,11 @@ internal sealed unsafe class MouseHookService : IDisposable
         if (!cursorAccessible)
             return true;
 
-        if (mouseWheelRouting == NativeMethods.MOUSEWHEEL_ROUTING_FOCUS && !foregroundAccessible)
+        if (mouseWheelRouting is NativeMethods.MOUSEWHEEL_ROUTING_FOCUS or NativeMethods.MOUSEWHEEL_ROUTING_HYBRID &&
+            !foregroundAccessible)
+        {
             return true;
+        }
 
         return testInputMode == TestInputMode.AutoDetect && ignoreTrackpads && !foregroundAccessible;
     }
@@ -329,7 +338,7 @@ internal sealed unsafe class MouseHookService : IDisposable
             // Also, UIPI blocks background WM_INPUT (RIDEV_INPUTSINK) while an elevated/UIAccess window holds foreground
             // focus, so pass through in AutoDetect + IgnoreTrackpads mode as well.
             uint wheelRouting = (uint)Volatile.Read(ref _mouseWheelRouting);
-            bool needForegroundCheck = wheelRouting == NativeMethods.MOUSEWHEEL_ROUTING_FOCUS ||
+            bool needForegroundCheck = wheelRouting is NativeMethods.MOUSEWHEEL_ROUTING_FOCUS or NativeMethods.MOUSEWHEEL_ROUTING_HYBRID ||
                                        (settings.TestInputMode == TestInputMode.AutoDetect && settings.IgnoreTrackpads);
             if (needForegroundCheck && !CanSendInputToForegroundWindow(now))
             {
@@ -518,6 +527,9 @@ internal sealed unsafe class MouseHookService : IDisposable
 
     internal void SeedPidCacheForTest(uint targetPid, long ticks, bool accessible) =>
         StorePidAccessCache(targetPid, ticks, accessible);
+
+    internal static bool TryGetCurrentProcessSecurityInfoForTest(out uint rid, out bool hasUiAccess) =>
+        TryGetProcessSecurityInfo(NativeMethods.GetCurrentProcess(), out rid, out hasUiAccess);
 
     internal bool TryGetPidCacheForTest(uint targetPid, long now, out bool accessible) =>
         TryGetCachedPidAccess(targetPid, now, out accessible);

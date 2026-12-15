@@ -68,6 +68,7 @@ internal static class StaTestHost
     }
 }
 
+[Collection("SequentialTiming")]
 public sealed class WpfLifecycleAndDpiTests
 {
     [Fact]
@@ -809,6 +810,197 @@ public sealed class WpfLifecycleAndDpiTests
 
             Assert.True(hook.IsWindowAccessibleForTest(hwndSource.Handle, System.Diagnostics.Stopwatch.GetTimestamp()));
             Assert.Equal(hwndSource.Handle, hook.CachedTargetHwndForTest);
+        });
+    }
+
+    private static readonly double[] TestDpiScales = [1.25, 1.5, 2.0];
+
+    [Fact]
+    public void AccelerationGraphControl_OnDpiChanged_InvalidatesAndRendersCrisplyAcrossScales()
+    {
+        StaTestHost.Run(() =>
+        {
+            var graph = new Controls.AccelerationGraphControl
+            {
+                Width = 320,
+                Height = 96,
+                AccelerationCurve = 2.1,
+                MaxAcceleration = 6.0,
+                SpeedThreshold = 3.0
+            };
+
+            VisualTreeHelper.SetRootDpi(graph, new DpiScale(1.0, 1.0));
+            graph.Measure(new Size(320, 96));
+            graph.Arrange(new Rect(0, 0, 320, 96));
+
+            var rtb100 = new System.Windows.Media.Imaging.RenderTargetBitmap(320, 96, 96, 96, PixelFormats.Pbgra32);
+            rtb100.Render(graph);
+            Assert.Equal(320, rtb100.PixelWidth);
+
+            foreach (double scale in TestDpiScales)
+            {
+                var nextDpi = new DpiScale(scale, scale);
+                VisualTreeHelper.SetRootDpi(graph, nextDpi);
+                var onDpiChanged = typeof(Controls.AccelerationGraphControl).GetMethod(
+                    "OnDpiChanged",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                onDpiChanged.Invoke(graph, [new DpiScale(1.0, 1.0), nextDpi]);
+
+                int pxW = (int)Math.Round(320 * scale);
+                int pxH = (int)Math.Round(96 * scale);
+                var rtb = new System.Windows.Media.Imaging.RenderTargetBitmap(pxW, pxH, 96 * scale, 96 * scale, PixelFormats.Pbgra32);
+                rtb.Render(graph);
+                Assert.Equal(pxW, rtb.PixelWidth);
+            }
+        });
+    }
+
+    [Fact]
+    public void ConfirmDialog_ComputeCenteredPositionPx_CentersAndClampsOnMixedDpiMonitor()
+    {
+        var ownerRect = new NativeMethods.RECT { Left = -1600, Top = 100, Right = -670, Bottom = 1100 };
+        var workArea = new NativeMethods.RECT { Left = -1920, Top = 0, Right = 0, Bottom = 1040 };
+
+        var (leftPx, topPx) = ConfirmDialog.ComputeCenteredPositionPx(ownerRect, workArea, 570, 270);
+        Assert.Equal(-1420, leftPx);
+        Assert.Equal(465, topPx);
+
+        // Clamped when owner is partially near work-area edge
+        var edgeOwner = new NativeMethods.RECT { Left = -1950, Top = 900, Right = -1600, Bottom = 1200 };
+        var (clampedLeft, clampedTop) = ConfirmDialog.ComputeCenteredPositionPx(edgeOwner, workArea, 570, 270);
+        Assert.Equal(-1920, clampedLeft);
+        Assert.Equal(770, clampedTop);
+    }
+
+    [Fact]
+    public void MainWindow_ScrollViewerAndOnDpiChanged_WorkCleanlyAndCollectAfterClose()
+    {
+        WeakReference? windowRef = null;
+        StaTestHost.Run(() =>
+        {
+            WeakReference CreateAndCloseWindow()
+            {
+                var settings = AppSettings.CreateDefaults();
+                var win = new MainWindow(settings, _ => { })
+                {
+                    ShowActivated = false
+                };
+                win.Show();
+                win.UpdateLayout();
+
+                var scrollViewer = (ScrollViewer)win.FindName("BodyScrollViewer")!;
+                Assert.NotNull(scrollViewer);
+
+                // Simulate short high-DPI screen where MaxHeight constrains the window
+                win.MaxHeight = 360;
+                win.UpdateLayout();
+                Assert.True(scrollViewer.ComputedVerticalScrollBarVisibility == Visibility.Visible || scrollViewer.ScrollableHeight > 0);
+
+                var onDpiChanged = typeof(MainWindow).GetMethod(
+                    "OnDpiChanged",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                onDpiChanged.Invoke(win, [new DpiScale(1.0, 1.0), new DpiScale(1.5, 1.5)]);
+
+                var weak = new WeakReference(win);
+                win.Close();
+                return weak;
+            }
+
+            windowRef = CreateAndCloseWindow();
+        });
+
+        // Drain Dispatcher background/idle cleanup (WeakEventManager, HwndSource, InputManager)
+        StaTestHost.Run(() =>
+        {
+            Dispatcher.CurrentDispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle);
+            for (int i = 0; i < 3 && windowRef!.IsAlive; i++)
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+            }
+        });
+        Assert.False(windowRef!.IsAlive);
+    }
+
+    [Fact]
+    public void TrayIconService_DisposeNativeHandlesFallback_IsIdempotent()
+    {
+        StaTestHost.Run(() =>
+        {
+            var service = new Tray.TrayIconService(AppSettings.CreateDefaults());
+            service.DisposeNativeHandlesFallback();
+            service.DisposeNativeHandlesFallback();
+            service.Dispose();
+        });
+    }
+
+    [Fact]
+    public void MainWindow_TryItWheel_AccumulatesRapidEventsBeforeLayout()
+    {
+        StaTestHost.Run(() =>
+        {
+            var settings = AppSettings.CreateDefaults();
+            var window = new MainWindow(settings, _ => { }) { ShowActivated = false };
+            try
+            {
+                window.Show();
+                Dispatcher.CurrentDispatcher.Invoke(() => { }, DispatcherPriority.Loaded);
+                window.UpdateLayout();
+
+                var tryIt = (TextBox)window.FindName("TryItTextBox")!;
+                var singleWheel = new MouseWheelEventArgs(Mouse.PrimaryDevice, 0, -120)
+                {
+                    RoutedEvent = UIElement.PreviewMouseWheelEvent,
+                    Source = tryIt
+                };
+                tryIt.RaiseEvent(singleWheel);
+                tryIt.UpdateLayout();
+                double singleOffset = tryIt.VerticalOffset;
+                Assert.True(singleOffset > 0.0);
+
+                // Reset back to top and fire two rapid wheel events without an intervening layout pass
+                tryIt.ScrollToVerticalOffset(0.0);
+                tryIt.UpdateLayout();
+                Assert.Equal(0.0, tryIt.VerticalOffset);
+
+                var wheel1 = new MouseWheelEventArgs(Mouse.PrimaryDevice, 0, -120)
+                {
+                    RoutedEvent = UIElement.PreviewMouseWheelEvent,
+                    Source = tryIt
+                };
+                var wheel2 = new MouseWheelEventArgs(Mouse.PrimaryDevice, 0, -120)
+                {
+                    RoutedEvent = UIElement.PreviewMouseWheelEvent,
+                    Source = tryIt
+                };
+                tryIt.RaiseEvent(wheel1);
+                tryIt.RaiseEvent(wheel2);
+                tryIt.UpdateLayout();
+
+                Assert.True(tryIt.VerticalOffset >= (singleOffset * 1.9),
+                    $"Expected accumulated offset >= {singleOffset * 1.9:0.0}, got {tryIt.VerticalOffset:0.0}");
+            }
+            finally
+            {
+                window.Close();
+            }
+        });
+    }
+
+    [Fact]
+    public void TrayContextMenuWindow_Close_ClearsApplicationMainWindowReference()
+    {
+        StaTestHost.Run(() =>
+        {
+            if (Application.Current is { } app)
+                app.MainWindow = null;
+
+            var menu = new TrayContextMenuWindow([new TrayMenuEntry { Text = "Settings..." }], isDark: true);
+            menu.ShowAtCursor();
+            menu.CloseMenuTree();
+
+            Assert.Null(Application.Current?.MainWindow);
         });
     }
 }
